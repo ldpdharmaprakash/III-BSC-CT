@@ -1,0 +1,1975 @@
+/*
+===============================================================================
+ONLINE LIBRARY MANAGEMENT SYSTEM
+COMPLETE WEEK-WISE DATABASE IMPLEMENTATION
+Target: Oracle 9i / SQL*Plus
+===============================================================================
+
+IMPORTANT EXECUTION ORDER
+1. Execute this file week by week, from top to bottom.
+2. Week 4 setup commands marked DBA ONLY require DBA privileges and must be
+   adapted to the lab server. Do not run CREATE DATABASE on a shared server.
+3. Run Week 5 table creation before Week 6 data insertion.
+4. Run Week 14 sequence/trigger scripts after the base tables exist.
+5. This script uses Oracle9i-compatible NUMBER, VARCHAR2, DATE, sequences,
+   triggers, PL/SQL, and traditional joins. It does not use IDENTITY columns.
+6. Business policies (loan days, maximum loans, fine per day) are configurable
+   in LIBRARY_POLICY. Confirm actual values with the institution.
+7. Run each week separately and inspect the result before moving forward.
+
+PROJECT TABLES
+CATEGORY, PUBLISHER, AUTHOR, BOOK, BOOK_AUTHOR, BOOK_COPY, MEMBER,
+APP_ROLE, USER_ACCOUNT, BOOK_ISSUE, BOOK_RETURN, LIBRARY_POLICY,
+FINE, FINE_PAYMENT.
+
+===============================================================================
+WEEK 1 – REQUIREMENT ANALYSIS AND PROJECT SCOPE
+===============================================================================
+
+No database DDL is required in Week 1. Record the confirmed requirements:
+- Users: Administrator, Librarian, Student/Faculty member, Database Admin.
+- Modules: Member, User/Role, Catalogue, Copy Inventory, Issue, Return,
+  Renewal (policy-controlled), Fine, Payment, Search, Reports, Security.
+- Inputs: member details, book metadata, copy accession number, issue/return
+  details, user accounts, fine payments.
+- Outputs: catalogue, available copies, current loans, overdue list, member
+  history, fine balance, payment history, inventory summary.
+- Rules: unique member number, username, ISBN (when supplied), accession no.;
+  only active members and available copies can be issued; one active issue per
+  copy; return date cannot precede issue date; payments cannot exceed balance.
+- Confirm: loan period, maximum active loans, daily fine rate, grace period,
+  renewal count, partial-payment rules, membership validity.
+
+WEEK 2 – DATABASE USERS, ENTITIES AND ATTRIBUTES
+===============================================================================
+
+Entity inventory:
+1. CATEGORY(category_id, category_name, description)
+2. PUBLISHER(publisher_id, publisher_name, contact details)
+3. AUTHOR(author_id, author_name, contact details)
+4. BOOK(book_id, isbn, title, edition, publication_year, language,
+   category_id, publisher_id, description)
+5. BOOK_AUTHOR(book_id, author_id)
+6. BOOK_COPY(copy_id, book_id, accession_no, location_code, copy_status)
+7. MEMBER(member_id, member_no, name, member_type, department, email,
+   phone, join_date, status)
+8. APP_ROLE(role_id, role_name, description)
+9. USER_ACCOUNT(user_id, username, password_hash, role_id, member_id,
+   account_status, created_date)
+10. BOOK_ISSUE(issue_id, member_id, copy_id, issue_date, due_date,
+    issued_by, issue_status)
+11. BOOK_RETURN(return_id, issue_id, return_date, received_by,
+    copy_condition, remarks)
+12. LIBRARY_POLICY(policy_id, policy_name, loan_days, max_active_loans,
+    fine_per_day, max_renewals, effective_from, active_flag)
+13. FINE(fine_id, issue_id, assessed_date, overdue_days, amount, fine_status)
+14. FINE_PAYMENT(payment_id, fine_id, payment_date, amount, payment_mode,
+    reference_no, received_by)
+
+WEEK 3 – ER MODEL, KEYS AND NORMALIZATION
+===============================================================================
+
+Relationship/cardinality design:
+CATEGORY 1:M BOOK
+PUBLISHER 1:M BOOK
+BOOK M:N AUTHOR through BOOK_AUTHOR
+BOOK 1:M BOOK_COPY
+MEMBER 1:M BOOK_ISSUE
+BOOK_COPY 1:M BOOK_ISSUE (historical issues; maximum one active issue)
+USER_ACCOUNT 1:M BOOK_ISSUE as issuing staff
+USER_ACCOUNT 1:M BOOK_RETURN as receiving staff
+BOOK_ISSUE 1:0..1 BOOK_RETURN
+BOOK_ISSUE 1:0..1 FINE
+FINE 1:M FINE_PAYMENT
+APP_ROLE 1:M USER_ACCOUNT
+MEMBER 0..1:1 USER_ACCOUNT
+
+Normalization notes:
+- 1NF: all columns hold atomic values; authors are not stored as comma-separated
+  values in BOOK.
+- 2NF: BOOK_AUTHOR has a composite key and no non-key attribute depends on only
+  part of that key.
+- 3NF: category, publisher, author, role and policy details are stored in their
+  own relations; descriptive values are not repeated in transaction rows.
+
+===============================================================================
+WEEK 4 – ORACLE9i SETUP AND DATABASE OBJECTS
+===============================================================================
+
+-- DBA ONLY: adapt path, size and naming to the actual Oracle server.
+-- CREATE TABLESPACE LIBRARY_TS
+--   DATAFILE '/path/to/library_ts01.dbf' SIZE 100M
+--   AUTOEXTEND ON NEXT 10M MAXSIZE 500M;
+
+-- DBA ONLY: create a dedicated schema owner (change password before use).
+-- CREATE USER LIBRARY identified by change_this_password
+--   DEFAULT TABLESPACE LIBRARY_TS
+--   TEMPORARY TABLESPACE TEMP;
+-- GRANT CONNECT, RESOURCE TO LIBRARY;
+
+-- If the schema is already created, connect as the LIBRARY schema owner.
+-- CONNECT LIBRARY/your_password;
+
+SET SERVEROUTPUT ON;
+SET FEEDBACK ON;
+SET VERIFY OFF;
+SET PAGESIZE 100;
+SET LINESIZE 180;
+
+-- Check Oracle version and current schema.
+SELECT * FROM PRODUCT_COMPONENT_VERSION;
+SELECT USER FROM DUAL;
+
+-- Inspect existing tables and objects.
+SELECT TABLE_NAME FROM USER_TABLES ORDER BY TABLE_NAME;
+SELECT OBJECT_NAME, OBJECT_TYPE, STATUS
+FROM USER_OBJECTS
+ORDER BY OBJECT_TYPE, OBJECT_NAME;
+
+===============================================================================
+WEEK 5 – CORE TABLES AND CONSTRAINTS (DDL)
+===============================================================================
+
+-- Drop order for a clean rebuild. Run only when existing project data can
+-- safely be deleted. Ignore ORA-00942 if a table does not exist.
+-- DROP TABLE FINE_PAYMENT CASCADE CONSTRAINTS;
+-- DROP TABLE FINE CASCADE CONSTRAINTS;
+-- DROP TABLE BOOK_RETURN CASCADE CONSTRAINTS;
+-- DROP TABLE BOOK_ISSUE CASCADE CONSTRAINTS;
+-- DROP TABLE USER_ACCOUNT CASCADE CONSTRAINTS;
+-- DROP TABLE APP_ROLE CASCADE CONSTRAINTS;
+-- DROP TABLE LIBRARY_POLICY CASCADE CONSTRAINTS;
+-- DROP TABLE BOOK_COPY CASCADE CONSTRAINTS;
+-- DROP TABLE BOOK_AUTHOR CASCADE CONSTRAINTS;
+-- DROP TABLE BOOK CASCADE CONSTRAINTS;
+-- DROP TABLE AUTHOR CASCADE CONSTRAINTS;
+-- DROP TABLE PUBLISHER CASCADE CONSTRAINTS;
+-- DROP TABLE CATEGORY CASCADE CONSTRAINTS;
+-- DROP TABLE MEMBER CASCADE CONSTRAINTS;
+
+CREATE TABLE CATEGORY (
+    CATEGORY_ID       NUMBER(10) NOT NULL,
+    CATEGORY_NAME     VARCHAR2(100) NOT NULL,
+    DESCRIPTION       VARCHAR2(500),
+    CONSTRAINT PK_CATEGORY PRIMARY KEY (CATEGORY_ID),
+    CONSTRAINT UQ_CATEGORY_NAME UNIQUE (CATEGORY_NAME)
+);
+
+CREATE TABLE PUBLISHER (
+    PUBLISHER_ID      NUMBER(10) NOT NULL,
+    PUBLISHER_NAME    VARCHAR2(150) NOT NULL,
+    EMAIL             VARCHAR2(120),
+    PHONE             VARCHAR2(20),
+    ADDRESS           VARCHAR2(300),
+    CONSTRAINT PK_PUBLISHER PRIMARY KEY (PUBLISHER_ID),
+    CONSTRAINT UQ_PUBLISHER_NAME UNIQUE (PUBLISHER_NAME)
+);
+
+CREATE TABLE AUTHOR (
+    AUTHOR_ID         NUMBER(10) NOT NULL,
+    AUTHOR_NAME       VARCHAR2(150) NOT NULL,
+    EMAIL             VARCHAR2(120),
+    COUNTRY           VARCHAR2(80),
+    CONSTRAINT PK_AUTHOR PRIMARY KEY (AUTHOR_ID)
+);
+
+CREATE TABLE MEMBER (
+    MEMBER_ID         NUMBER(10) NOT NULL,
+    MEMBER_NO         VARCHAR2(30) NOT NULL,
+    FIRST_NAME        VARCHAR2(80) NOT NULL,
+    LAST_NAME         VARCHAR2(80),
+    MEMBER_TYPE       VARCHAR2(20) NOT NULL,
+    DEPARTMENT        VARCHAR2(100),
+    EMAIL             VARCHAR2(120),
+    PHONE             VARCHAR2(20),
+    JOIN_DATE         DATE DEFAULT SYSDATE NOT NULL,
+    STATUS            VARCHAR2(15) DEFAULT 'ACTIVE' NOT NULL,
+    CONSTRAINT PK_MEMBER PRIMARY KEY (MEMBER_ID),
+    CONSTRAINT UQ_MEMBER_NO UNIQUE (MEMBER_NO),
+    CONSTRAINT UQ_MEMBER_EMAIL UNIQUE (EMAIL),
+    CONSTRAINT CK_MEMBER_TYPE CHECK
+      (MEMBER_TYPE IN ('STUDENT','FACULTY','STAFF')),
+    CONSTRAINT CK_MEMBER_STATUS CHECK
+      (STATUS IN ('ACTIVE','SUSPENDED','INACTIVE'))
+);
+
+CREATE TABLE APP_ROLE (
+    ROLE_ID           NUMBER(10) NOT NULL,
+    ROLE_NAME         VARCHAR2(30) NOT NULL,
+    DESCRIPTION       VARCHAR2(200),
+    CONSTRAINT PK_APP_ROLE PRIMARY KEY (ROLE_ID),
+    CONSTRAINT UQ_APP_ROLE_NAME UNIQUE (ROLE_NAME),
+    CONSTRAINT CK_APP_ROLE_NAME CHECK
+      (ROLE_NAME IN ('ADMIN','LIBRARIAN','MEMBER'))
+);
+
+CREATE TABLE BOOK (
+    BOOK_ID           NUMBER(10) NOT NULL,
+    ISBN              VARCHAR2(20),
+    TITLE             VARCHAR2(250) NOT NULL,
+    EDITION           VARCHAR2(30),
+    PUBLICATION_YEAR  NUMBER(4),
+    LANGUAGE          VARCHAR2(40),
+    CATEGORY_ID       NUMBER(10) NOT NULL,
+    PUBLISHER_ID      NUMBER(10),
+    DESCRIPTION       VARCHAR2(1000),
+    CONSTRAINT PK_BOOK PRIMARY KEY (BOOK_ID),
+    CONSTRAINT UQ_BOOK_ISBN UNIQUE (ISBN),
+    CONSTRAINT FK_BOOK_CATEGORY FOREIGN KEY (CATEGORY_ID)
+      REFERENCES CATEGORY(CATEGORY_ID),
+    CONSTRAINT FK_BOOK_PUBLISHER FOREIGN KEY (PUBLISHER_ID)
+      REFERENCES PUBLISHER(PUBLISHER_ID),
+    CONSTRAINT CK_BOOK_YEAR CHECK
+      (PUBLICATION_YEAR IS NULL OR PUBLICATION_YEAR BETWEEN 1450 AND 2100)
+);
+
+CREATE TABLE BOOK_AUTHOR (
+    BOOK_ID           NUMBER(10) NOT NULL,
+    AUTHOR_ID         NUMBER(10) NOT NULL,
+    CONSTRAINT PK_BOOK_AUTHOR PRIMARY KEY (BOOK_ID, AUTHOR_ID),
+    CONSTRAINT FK_BA_BOOK FOREIGN KEY (BOOK_ID)
+      REFERENCES BOOK(BOOK_ID),
+    CONSTRAINT FK_BA_AUTHOR FOREIGN KEY (AUTHOR_ID)
+      REFERENCES AUTHOR(AUTHOR_ID)
+);
+
+CREATE TABLE BOOK_COPY (
+    COPY_ID           NUMBER(10) NOT NULL,
+    BOOK_ID           NUMBER(10) NOT NULL,
+    ACCESSION_NO      VARCHAR2(40) NOT NULL,
+    LOCATION_CODE     VARCHAR2(50),
+    COPY_STATUS       VARCHAR2(15) DEFAULT 'AVAILABLE' NOT NULL,
+    ACQUIRED_DATE     DATE DEFAULT SYSDATE,
+    CONSTRAINT PK_BOOK_COPY PRIMARY KEY (COPY_ID),
+    CONSTRAINT UQ_COPY_ACCESSION UNIQUE (ACCESSION_NO),
+    CONSTRAINT FK_COPY_BOOK FOREIGN KEY (BOOK_ID)
+      REFERENCES BOOK(BOOK_ID),
+    CONSTRAINT CK_COPY_STATUS CHECK
+      (COPY_STATUS IN ('AVAILABLE','ISSUED','DAMAGED','LOST','WITHDRAWN'))
+);
+
+CREATE TABLE USER_ACCOUNT (
+    USER_ID           NUMBER(10) NOT NULL,
+    USERNAME          VARCHAR2(50) NOT NULL,
+    PASSWORD_HASH     VARCHAR2(250) NOT NULL,
+    ROLE_ID           NUMBER(10) NOT NULL,
+    MEMBER_ID         NUMBER(10),
+    ACCOUNT_STATUS    VARCHAR2(15) DEFAULT 'ACTIVE' NOT NULL,
+    CREATED_DATE      DATE DEFAULT SYSDATE NOT NULL,
+    CONSTRAINT PK_USER_ACCOUNT PRIMARY KEY (USER_ID),
+    CONSTRAINT UQ_USERNAME UNIQUE (USERNAME),
+    CONSTRAINT UQ_USER_MEMBER UNIQUE (MEMBER_ID),
+    CONSTRAINT FK_USER_ROLE FOREIGN KEY (ROLE_ID)
+      REFERENCES APP_ROLE(ROLE_ID),
+    CONSTRAINT FK_USER_MEMBER FOREIGN KEY (MEMBER_ID)
+      REFERENCES MEMBER(MEMBER_ID),
+    CONSTRAINT CK_USER_STATUS CHECK
+      (ACCOUNT_STATUS IN ('ACTIVE','DISABLED','LOCKED'))
+);
+
+CREATE TABLE LIBRARY_POLICY (
+    POLICY_ID         NUMBER(10) NOT NULL,
+    POLICY_NAME       VARCHAR2(100) NOT NULL,
+    LOAN_DAYS         NUMBER(3) NOT NULL,
+    MAX_ACTIVE_LOANS  NUMBER(3) NOT NULL,
+    FINE_PER_DAY      NUMBER(8,2) DEFAULT 0 NOT NULL,
+    MAX_RENEWALS      NUMBER(2) DEFAULT 0 NOT NULL,
+    EFFECTIVE_FROM    DATE DEFAULT SYSDATE NOT NULL,
+    ACTIVE_FLAG       CHAR(1) DEFAULT 'Y' NOT NULL,
+    CONSTRAINT PK_LIBRARY_POLICY PRIMARY KEY (POLICY_ID),
+    CONSTRAINT CK_POLICY_LOAN_DAYS CHECK (LOAN_DAYS > 0),
+    CONSTRAINT CK_POLICY_MAX_LOANS CHECK (MAX_ACTIVE_LOANS > 0),
+    CONSTRAINT CK_POLICY_FINE CHECK (FINE_PER_DAY >= 0),
+    CONSTRAINT CK_POLICY_RENEWALS CHECK (MAX_RENEWALS >= 0),
+    CONSTRAINT CK_POLICY_ACTIVE CHECK (ACTIVE_FLAG IN ('Y','N'))
+);
+
+CREATE TABLE BOOK_ISSUE (
+    ISSUE_ID          NUMBER(10) NOT NULL,
+    MEMBER_ID         NUMBER(10) NOT NULL,
+    COPY_ID           NUMBER(10) NOT NULL,
+    ISSUE_DATE        DATE DEFAULT SYSDATE NOT NULL,
+    DUE_DATE          DATE NOT NULL,
+    ISSUED_BY         NUMBER(10) NOT NULL,
+    ISSUE_STATUS      VARCHAR2(15) DEFAULT 'ISSUED' NOT NULL,
+    RENEWAL_COUNT     NUMBER(2) DEFAULT 0 NOT NULL,
+    CONSTRAINT PK_BOOK_ISSUE PRIMARY KEY (ISSUE_ID),
+    CONSTRAINT FK_ISSUE_MEMBER FOREIGN KEY (MEMBER_ID)
+      REFERENCES MEMBER(MEMBER_ID),
+    CONSTRAINT FK_ISSUE_COPY FOREIGN KEY (COPY_ID)
+      REFERENCES BOOK_COPY(COPY_ID),
+    CONSTRAINT FK_ISSUE_STAFF FOREIGN KEY (ISSUED_BY)
+      REFERENCES USER_ACCOUNT(USER_ID),
+    CONSTRAINT CK_ISSUE_DATES CHECK (DUE_DATE >= ISSUE_DATE),
+    CONSTRAINT CK_ISSUE_STATUS CHECK
+      (ISSUE_STATUS IN ('ISSUED','RETURNED','LOST')),
+    CONSTRAINT CK_ISSUE_RENEWALS CHECK (RENEWAL_COUNT >= 0)
+);
+
+CREATE TABLE BOOK_RETURN (
+    RETURN_ID         NUMBER(10) NOT NULL,
+    ISSUE_ID          NUMBER(10) NOT NULL,
+    RETURN_DATE       DATE DEFAULT SYSDATE NOT NULL,
+    RECEIVED_BY       NUMBER(10) NOT NULL,
+    COPY_CONDITION    VARCHAR2(15) DEFAULT 'GOOD' NOT NULL,
+    REMARKS           VARCHAR2(500),
+    CONSTRAINT PK_BOOK_RETURN PRIMARY KEY (RETURN_ID),
+    CONSTRAINT UQ_RETURN_ISSUE UNIQUE (ISSUE_ID),
+    CONSTRAINT FK_RETURN_ISSUE FOREIGN KEY (ISSUE_ID)
+      REFERENCES BOOK_ISSUE(ISSUE_ID),
+    CONSTRAINT FK_RETURN_STAFF FOREIGN KEY (RECEIVED_BY)
+      REFERENCES USER_ACCOUNT(USER_ID),
+    CONSTRAINT CK_RETURN_CONDITION CHECK
+      (COPY_CONDITION IN ('GOOD','DAMAGED','LOST'))
+);
+
+CREATE TABLE FINE (
+    FINE_ID           NUMBER(10) NOT NULL,
+    ISSUE_ID          NUMBER(10) NOT NULL,
+    ASSESSED_DATE     DATE DEFAULT SYSDATE NOT NULL,
+    OVERDUE_DAYS      NUMBER(5) DEFAULT 0 NOT NULL,
+    AMOUNT            NUMBER(10,2) NOT NULL,
+    FINE_STATUS       VARCHAR2(15) DEFAULT 'UNPAID' NOT NULL,
+    CONSTRAINT PK_FINE PRIMARY KEY (FINE_ID),
+    CONSTRAINT UQ_FINE_ISSUE UNIQUE (ISSUE_ID),
+    CONSTRAINT FK_FINE_ISSUE FOREIGN KEY (ISSUE_ID)
+      REFERENCES BOOK_ISSUE(ISSUE_ID),
+    CONSTRAINT CK_FINE_DAYS CHECK (OVERDUE_DAYS >= 0),
+    CONSTRAINT CK_FINE_AMOUNT CHECK (AMOUNT >= 0),
+    CONSTRAINT CK_FINE_STATUS CHECK
+      (FINE_STATUS IN ('UNPAID','PARTIAL','PAID','WAIVED'))
+);
+
+CREATE TABLE FINE_PAYMENT (
+    PAYMENT_ID        NUMBER(10) NOT NULL,
+    FINE_ID           NUMBER(10) NOT NULL,
+    PAYMENT_DATE      DATE DEFAULT SYSDATE NOT NULL,
+    AMOUNT            NUMBER(10,2) NOT NULL,
+    PAYMENT_MODE      VARCHAR2(20) NOT NULL,
+    REFERENCE_NO      VARCHAR2(80),
+    RECEIVED_BY       NUMBER(10) NOT NULL,
+    CONSTRAINT PK_FINE_PAYMENT PRIMARY KEY (PAYMENT_ID),
+    CONSTRAINT FK_PAYMENT_FINE FOREIGN KEY (FINE_ID)
+      REFERENCES FINE(FINE_ID),
+    CONSTRAINT FK_PAYMENT_STAFF FOREIGN KEY (RECEIVED_BY)
+      REFERENCES USER_ACCOUNT(USER_ID),
+    CONSTRAINT CK_PAYMENT_AMOUNT CHECK (AMOUNT > 0),
+    CONSTRAINT CK_PAYMENT_MODE CHECK
+      (PAYMENT_MODE IN ('CASH','CARD','UPI','BANK','OTHER'))
+);
+
+-- Verify table creation and constraints.
+SELECT TABLE_NAME FROM USER_TABLES ORDER BY TABLE_NAME;
+SELECT CONSTRAINT_NAME, TABLE_NAME, CONSTRAINT_TYPE, STATUS
+FROM USER_CONSTRAINTS
+WHERE TABLE_NAME IN
+ ('CATEGORY','PUBLISHER','AUTHOR','MEMBER','APP_ROLE','BOOK','BOOK_AUTHOR',
+  'BOOK_COPY','USER_ACCOUNT','LIBRARY_POLICY','BOOK_ISSUE','BOOK_RETURN',
+  'FINE','FINE_PAYMENT')
+ORDER BY TABLE_NAME, CONSTRAINT_TYPE;
+
+===============================================================================
+WEEK 6 – SAMPLE DATA AND BASIC DML
+===============================================================================
+
+-- Reference/master data. IDs are explicit here so the first data load is
+-- deterministic. Week 14 adds sequences/triggers for subsequent inserts.
+INSERT INTO CATEGORY VALUES (1,'Programming','Programming and software development');
+INSERT INTO CATEGORY VALUES (2,'Database Systems','Database design and management');
+INSERT INTO CATEGORY VALUES (3,'Computer Networks','Networking and communication');
+INSERT INTO CATEGORY VALUES (4,'Operating Systems','Operating system concepts');
+
+INSERT INTO PUBLISHER VALUES
+ (1,'Tech Press','contact@techpress.example','9000000001','Chennai');
+INSERT INTO PUBLISHER VALUES
+ (2,'Academic Publications','info@academic.example','9000000002','Coimbatore');
+
+INSERT INTO AUTHOR VALUES (1,'A. Kumar','akumar@example.test','India');
+INSERT INTO AUTHOR VALUES (2,'S. Raman','sraman@example.test','India');
+INSERT INTO AUTHOR VALUES (3,'R. Sharma','rsharma@example.test','India');
+
+INSERT INTO MEMBER VALUES
+ (1,'BCAS001','Arun','K','STUDENT','Computer Technology',
+  'arun@example.test','9000010001',DATE '2026-06-01','ACTIVE');
+INSERT INTO MEMBER VALUES
+ (2,'BCAS002','Priya','S','STUDENT','Computer Technology',
+  'priya@example.test','9000010002',DATE '2026-06-01','ACTIVE');
+INSERT INTO MEMBER VALUES
+ (3,'BCAS003','Meena','R','FACULTY','Computer Science',
+  'meena@example.test','9000010003',DATE '2026-06-01','ACTIVE');
+INSERT INTO MEMBER VALUES
+ (4,'BCAS004','Karthik','M','STUDENT','Computer Technology',
+  'karthik@example.test','9000010004',DATE '2026-06-01','SUSPENDED');
+
+INSERT INTO APP_ROLE VALUES (1,'ADMIN','System administrator');
+INSERT INTO APP_ROLE VALUES (2,'LIBRARIAN','Library circulation staff');
+INSERT INTO APP_ROLE VALUES (3,'MEMBER','Student or faculty portal user');
+
+INSERT INTO BOOK VALUES
+ (1,'9780000000001','Introduction to Java','3rd',2022,'English',1,1,
+  'Java programming fundamentals');
+INSERT INTO BOOK VALUES
+ (2,'9780000000002','Database Management Systems','2nd',2021,'English',2,2,
+  'Relational database concepts and SQL');
+INSERT INTO BOOK VALUES
+ (3,'9780000000003','Computer Networks','5th',2020,'English',3,1,
+  'Network architecture and protocols');
+INSERT INTO BOOK VALUES
+ (4,'9780000000004','Operating System Concepts','1st',2023,'English',4,2,
+  'Processes, memory and file systems');
+
+INSERT INTO BOOK_AUTHOR VALUES (1,1);
+INSERT INTO BOOK_AUTHOR VALUES (2,2);
+INSERT INTO BOOK_AUTHOR VALUES (3,3);
+INSERT INTO BOOK_AUTHOR VALUES (4,1);
+
+INSERT INTO BOOK_COPY VALUES
+ (1,1,'ACC-JAVA-001','RACK-A1','AVAILABLE',DATE '2026-06-05');
+INSERT INTO BOOK_COPY VALUES
+ (2,1,'ACC-JAVA-002','RACK-A1','AVAILABLE',DATE '2026-06-05');
+INSERT INTO BOOK_COPY VALUES
+ (3,2,'ACC-DBMS-001','RACK-B1','AVAILABLE',DATE '2026-06-06');
+INSERT INTO BOOK_COPY VALUES
+ (4,3,'ACC-NET-001','RACK-C1','AVAILABLE',DATE '2026-06-06');
+INSERT INTO BOOK_COPY VALUES
+ (5,4,'ACC-OS-001','RACK-D1','AVAILABLE',DATE '2026-06-07');
+
+-- Password hashes are placeholders for database demonstration only.
+-- In a real application, generate secure salted hashes in the application.
+INSERT INTO USER_ACCOUNT VALUES
+ (1,'admin_demo','replace_with_secure_hash',1,NULL,'ACTIVE',SYSDATE);
+INSERT INTO USER_ACCOUNT VALUES
+ (2,'librarian_demo','replace_with_secure_hash',2,NULL,'ACTIVE',SYSDATE);
+INSERT INTO USER_ACCOUNT VALUES
+ (3,'arun_demo','replace_with_secure_hash',3,1,'ACTIVE',SYSDATE);
+INSERT INTO USER_ACCOUNT VALUES
+ (4,'priya_demo','replace_with_secure_hash',3,2,'ACTIVE',SYSDATE);
+
+INSERT INTO LIBRARY_POLICY VALUES
+ (1,'Standard College Loan',14,3,2.00,1,DATE '2026-01-01','Y');
+
+COMMIT;
+
+-- INSERT additional member.
+INSERT INTO MEMBER
+ (MEMBER_ID,MEMBER_NO,FIRST_NAME,LAST_NAME,MEMBER_TYPE,DEPARTMENT,
+  EMAIL,PHONE,JOIN_DATE,STATUS)
+VALUES
+ (5,'BCAS005','Naveen','P','STUDENT','Computer Technology',
+  'naveen@example.test','9000010005',SYSDATE,'ACTIVE');
+
+-- UPDATE: correct a member phone number.
+UPDATE MEMBER
+SET PHONE = '9888800005'
+WHERE MEMBER_NO = 'BCAS005';
+
+-- UPDATE: change a book's description.
+UPDATE BOOK
+SET DESCRIPTION = 'Complete introduction to relational database concepts'
+WHERE BOOK_ID = 2;
+
+-- DELETE demonstration: delete only an unused test member.
+-- This row has no issue and no account, so foreign keys will permit deletion.
+DELETE FROM MEMBER WHERE MEMBER_NO = 'BCAS005';
+
+-- Basic retrieval and relationship validation.
+SELECT * FROM MEMBER ORDER BY MEMBER_ID;
+SELECT * FROM BOOK ORDER BY TITLE;
+SELECT * FROM BOOK_COPY ORDER BY ACCESSION_NO;
+SELECT b.BOOK_ID, b.TITLE, c.ACCESSION_NO, c.COPY_STATUS
+FROM BOOK b, BOOK_COPY c
+WHERE b.BOOK_ID = c.BOOK_ID
+ORDER BY b.TITLE, c.ACCESSION_NO;
+
+-- DML transaction practice.
+SAVEPOINT BEFORE_MEMBER_UPDATE;
+UPDATE MEMBER SET STATUS = 'SUSPENDED' WHERE MEMBER_ID = 2;
+ROLLBACK TO BEFORE_MEMBER_UPDATE;
+COMMIT;
+
+===============================================================================
+WEEK 7 – BASIC SQL QUERY DEVELOPMENT
+===============================================================================
+
+-- WHERE, comparison and logical operators.
+SELECT MEMBER_NO, FIRST_NAME, LAST_NAME, MEMBER_TYPE, STATUS
+FROM MEMBER
+WHERE STATUS = 'ACTIVE';
+
+SELECT MEMBER_NO, FIRST_NAME, DEPARTMENT
+FROM MEMBER
+WHERE MEMBER_TYPE = 'STUDENT'
+  AND DEPARTMENT = 'Computer Technology';
+
+SELECT BOOK_ID, TITLE, PUBLICATION_YEAR
+FROM BOOK
+WHERE PUBLICATION_YEAR BETWEEN 2020 AND 2024;
+
+SELECT BOOK_ID, TITLE
+FROM BOOK
+WHERE TITLE LIKE '%Database%';
+
+SELECT BOOK_ID, TITLE
+FROM BOOK
+WHERE CATEGORY_ID IN (1,2,4);
+
+-- ORDER BY and arithmetic expressions.
+SELECT TITLE, PUBLICATION_YEAR, (2026 - PUBLICATION_YEAR) AS APPROX_AGE
+FROM BOOK
+ORDER BY TITLE;
+
+SELECT ISSUE_ID, DUE_DATE, (TRUNC(SYSDATE) - TRUNC(DUE_DATE)) AS DAYS_PAST_DUE
+FROM BOOK_ISSUE
+WHERE ISSUE_STATUS = 'ISSUED'
+ORDER BY DUE_DATE;
+
+-- CASE expression.
+SELECT MEMBER_NO, FIRST_NAME,
+       CASE STATUS
+         WHEN 'ACTIVE' THEN 'Can borrow'
+         WHEN 'SUSPENDED' THEN 'Borrowing blocked'
+         ELSE 'Membership inactive'
+       END AS BORROWING_ACCESS
+FROM MEMBER;
+
+SELECT ACCESSION_NO,
+       CASE COPY_STATUS
+         WHEN 'AVAILABLE' THEN 'Ready for issue'
+         WHEN 'ISSUED' THEN 'With member'
+         WHEN 'DAMAGED' THEN 'Maintenance'
+         WHEN 'LOST' THEN 'Missing'
+         ELSE 'Not circulating'
+       END AS COPY_DESCRIPTION
+FROM BOOK_COPY;
+
+-- Character functions.
+SELECT UPPER(TITLE) AS UPPER_TITLE,
+       LOWER(TITLE) AS LOWER_TITLE,
+       INITCAP(TITLE) AS FORMATTED_TITLE,
+       LENGTH(TITLE) AS TITLE_LENGTH
+FROM BOOK;
+
+SELECT MEMBER_NO, SUBSTR(FIRST_NAME,1,3) AS NAME_PREFIX,
+       INSTR(FIRST_NAME,'a') AS POSITION_OF_A,
+       NVL(EMAIL,'No email') AS EMAIL_DISPLAY
+FROM MEMBER;
+
+-- Number functions.
+SELECT ROUND(123.456,2) AS ROUND_VALUE,
+       TRUNC(123.456,2) AS TRUNC_VALUE,
+       MOD(17,5) AS REMAINDER,
+       ABS(-25) AS ABSOLUTE_VALUE
+FROM DUAL;
+
+-- Date functions.
+SELECT SYSDATE AS CURRENT_DATE,
+       ADD_MONTHS(SYSDATE,1) AS ONE_MONTH_LATER,
+       LAST_DAY(SYSDATE) AS MONTH_END,
+       MONTHS_BETWEEN(SYSDATE,DATE '2026-01-01') AS MONTHS_SINCE_JAN
+FROM DUAL;
+
+SELECT MEMBER_NO, JOIN_DATE,
+       TO_CHAR(JOIN_DATE,'DD-MON-YYYY') AS JOIN_DATE_TEXT
+FROM MEMBER;
+
+-- Conversion functions.
+SELECT TO_CHAR(BOOK_ID) AS BOOK_ID_TEXT,
+       TO_DATE('14-DEC-2026','DD-MON-YYYY') AS CONVERTED_DATE
+FROM BOOK
+WHERE BOOK_ID = 1;
+
+-- SQL*Plus substitution variables. Enter a valid category ID when prompted.
+-- SELECT BOOK_ID, TITLE FROM BOOK WHERE CATEGORY_ID = &ENTER_CATEGORY_ID;
+
+-- Customized prompt example.
+-- ACCEPT P_MEMBER_NO CHAR PROMPT 'Enter member number: '
+-- SELECT MEMBER_NO, FIRST_NAME, STATUS
+-- FROM MEMBER WHERE MEMBER_NO = '&P_MEMBER_NO';
+
+-- NULL handling.
+SELECT MEMBER_NO, NVL(EMAIL,'Email not provided') AS EMAIL
+FROM MEMBER;
+
+===============================================================================
+WEEK 8 – AGGREGATE QUERIES AND REPORTS
+===============================================================================
+
+-- Total books, copies, members and active members.
+SELECT COUNT(*) AS TOTAL_BOOK_TITLES FROM BOOK;
+SELECT COUNT(*) AS TOTAL_PHYSICAL_COPIES FROM BOOK_COPY;
+SELECT COUNT(*) AS TOTAL_MEMBERS FROM MEMBER;
+SELECT COUNT(*) AS ACTIVE_MEMBERS FROM MEMBER WHERE STATUS = 'ACTIVE';
+
+-- GROUP BY category.
+SELECT c.CATEGORY_NAME, COUNT(b.BOOK_ID) AS TITLE_COUNT
+FROM CATEGORY c, BOOK b
+WHERE c.CATEGORY_ID = b.CATEGORY_ID(+)
+GROUP BY c.CATEGORY_NAME
+ORDER BY c.CATEGORY_NAME;
+
+-- Inventory status summary.
+SELECT COPY_STATUS, COUNT(*) AS COPY_COUNT
+FROM BOOK_COPY
+GROUP BY COPY_STATUS
+ORDER BY COPY_STATUS;
+
+-- Available copies by book title.
+SELECT b.BOOK_ID, b.TITLE, COUNT(c.COPY_ID) AS AVAILABLE_COPIES
+FROM BOOK b, BOOK_COPY c
+WHERE b.BOOK_ID = c.BOOK_ID
+  AND c.COPY_STATUS = 'AVAILABLE'
+GROUP BY b.BOOK_ID, b.TITLE
+HAVING COUNT(c.COPY_ID) > 0
+ORDER BY b.TITLE;
+
+-- Member count by type and status.
+SELECT MEMBER_TYPE, STATUS, COUNT(*) AS MEMBER_COUNT
+FROM MEMBER
+GROUP BY MEMBER_TYPE, STATUS
+ORDER BY MEMBER_TYPE, STATUS;
+
+-- Current issue count by member.
+SELECT m.MEMBER_NO, m.FIRST_NAME, COUNT(i.ISSUE_ID) AS ACTIVE_ISSUES
+FROM MEMBER m, BOOK_ISSUE i
+WHERE m.MEMBER_ID = i.MEMBER_ID
+  AND i.ISSUE_STATUS = 'ISSUED'
+GROUP BY m.MEMBER_NO, m.FIRST_NAME
+ORDER BY ACTIVE_ISSUES DESC;
+
+-- Overdue count and total overdue days.
+SELECT COUNT(*) AS OVERDUE_ISSUE_COUNT,
+       NVL(SUM(TRUNC(SYSDATE)-TRUNC(DUE_DATE)),0) AS TOTAL_OVERDUE_DAYS
+FROM BOOK_ISSUE
+WHERE ISSUE_STATUS = 'ISSUED'
+  AND DUE_DATE < TRUNC(SYSDATE);
+
+-- Fine totals by status.
+SELECT FINE_STATUS, COUNT(*) AS FINE_COUNT,
+       SUM(AMOUNT) AS TOTAL_ASSESSED
+FROM FINE
+GROUP BY FINE_STATUS;
+
+-- Payment totals by mode.
+SELECT PAYMENT_MODE, COUNT(*) AS PAYMENT_COUNT, SUM(AMOUNT) AS TOTAL_PAID
+FROM FINE_PAYMENT
+GROUP BY PAYMENT_MODE
+ORDER BY PAYMENT_MODE;
+
+-- HAVING: categories with at least one title.
+SELECT CATEGORY_ID, COUNT(*) AS TITLE_COUNT
+FROM BOOK
+GROUP BY CATEGORY_ID
+HAVING COUNT(*) >= 1;
+
+===============================================================================
+WEEK 9 – JOINS, SET OPERATIONS AND DATABASE ADMINISTRATION
+===============================================================================
+
+-- INNER JOIN: book with category and publisher.
+SELECT b.BOOK_ID, b.TITLE, c.CATEGORY_NAME, p.PUBLISHER_NAME
+FROM BOOK b
+JOIN CATEGORY c ON c.CATEGORY_ID = b.CATEGORY_ID
+LEFT JOIN PUBLISHER p ON p.PUBLISHER_ID = b.PUBLISHER_ID
+ORDER BY b.TITLE;
+
+-- Multi-table join: book, author, copy.
+SELECT b.TITLE, a.AUTHOR_NAME, cp.ACCESSION_NO, cp.COPY_STATUS
+FROM BOOK b
+JOIN BOOK_AUTHOR ba ON ba.BOOK_ID = b.BOOK_ID
+JOIN AUTHOR a ON a.AUTHOR_ID = ba.AUTHOR_ID
+JOIN BOOK_COPY cp ON cp.BOOK_ID = b.BOOK_ID
+ORDER BY b.TITLE, a.AUTHOR_NAME, cp.ACCESSION_NO;
+
+-- LEFT OUTER JOIN: include titles even when no copies exist.
+SELECT b.TITLE, cp.ACCESSION_NO
+FROM BOOK b
+LEFT OUTER JOIN BOOK_COPY cp ON cp.BOOK_ID = b.BOOK_ID
+ORDER BY b.TITLE;
+
+-- RIGHT OUTER JOIN.
+SELECT b.TITLE, cp.ACCESSION_NO
+FROM BOOK b
+RIGHT OUTER JOIN BOOK_COPY cp ON cp.BOOK_ID = b.BOOK_ID;
+
+-- FULL OUTER JOIN (supported by Oracle 9i).
+SELECT b.TITLE, cp.ACCESSION_NO
+FROM BOOK b
+FULL OUTER JOIN BOOK_COPY cp ON cp.BOOK_ID = b.BOOK_ID;
+
+-- SELF JOIN: members in the same department.
+SELECT m1.MEMBER_NO, m1.FIRST_NAME, m2.MEMBER_NO, m2.FIRST_NAME,
+       m1.DEPARTMENT
+FROM MEMBER m1, MEMBER m2
+WHERE m1.DEPARTMENT = m2.DEPARTMENT
+  AND m1.MEMBER_ID < m2.MEMBER_ID;
+
+-- NATURAL JOIN demonstration. Use only when same-named join columns are
+-- intentional; explicit JOIN ... ON is preferred in production.
+SELECT CATEGORY_ID, CATEGORY_NAME, TITLE
+FROM CATEGORY NATURAL JOIN BOOK;
+
+-- CROSS JOIN demonstration; produces every category/book combination.
+SELECT c.CATEGORY_NAME, b.TITLE
+FROM CATEGORY c CROSS JOIN BOOK b;
+
+-- UNION: all unique members represented in two result sets.
+SELECT MEMBER_NO AS IDENTIFIER FROM MEMBER WHERE MEMBER_TYPE = 'STUDENT'
+UNION
+SELECT MEMBER_NO AS IDENTIFIER FROM MEMBER WHERE STATUS = 'ACTIVE';
+
+-- UNION ALL retains duplicates.
+SELECT MEMBER_NO AS IDENTIFIER FROM MEMBER WHERE MEMBER_TYPE = 'STUDENT'
+UNION ALL
+SELECT MEMBER_NO AS IDENTIFIER FROM MEMBER WHERE STATUS = 'ACTIVE';
+
+-- INTERSECT: active students.
+SELECT MEMBER_NO FROM MEMBER WHERE MEMBER_TYPE = 'STUDENT'
+INTERSECT
+SELECT MEMBER_NO FROM MEMBER WHERE STATUS = 'ACTIVE';
+
+-- MINUS: students who are not active.
+SELECT MEMBER_NO FROM MEMBER WHERE MEMBER_TYPE = 'STUDENT'
+MINUS
+SELECT MEMBER_NO FROM MEMBER WHERE STATUS = 'ACTIVE';
+
+-- Database administration commands: DBA ONLY / adapt usernames and paths.
+-- CREATE TABLESPACE LIBRARY_DATA
+--   DATAFILE '/path/library_data01.dbf' SIZE 100M;
+-- CREATE USER LIBRARY_REPORT identified by change_report_password
+--   DEFAULT TABLESPACE LIBRARY_DATA TEMPORARY TABLESPACE TEMP;
+-- GRANT CREATE SESSION TO LIBRARY_REPORT;
+-- GRANT SELECT ON LIBRARY.BOOK TO LIBRARY_REPORT;
+-- GRANT SELECT ON LIBRARY.BOOK_COPY TO LIBRARY_REPORT;
+-- GRANT SELECT ON LIBRARY.CATEGORY TO LIBRARY_REPORT;
+-- REVOKE SELECT ON LIBRARY.BOOK FROM LIBRARY_REPORT;
+-- DROP USER LIBRARY_REPORT CASCADE;
+
+-- Create application roles (database roles; execute as DBA).
+-- CREATE ROLE LIBRARY_READ_ROLE;
+-- CREATE ROLE LIBRARY_STAFF_ROLE;
+-- GRANT CREATE SESSION TO LIBRARY_READ_ROLE;
+-- GRANT SELECT ON BOOK TO LIBRARY_READ_ROLE;
+-- GRANT SELECT ON BOOK_COPY TO LIBRARY_READ_ROLE;
+-- GRANT SELECT ON MEMBER TO LIBRARY_STAFF_ROLE;
+-- GRANT INSERT, UPDATE ON MEMBER TO LIBRARY_STAFF_ROLE;
+-- GRANT LIBRARY_READ_ROLE TO LIBRARY_STAFF_ROLE;
+
+-- Data dictionary inspection.
+SELECT TABLE_NAME, TABLESPACE_NAME FROM USER_TABLES ORDER BY TABLE_NAME;
+SELECT INDEX_NAME, TABLE_NAME, UNIQUENESS FROM USER_INDEXES;
+SELECT SEQUENCE_NAME, MIN_VALUE, MAX_VALUE, INCREMENT_BY
+FROM USER_SEQUENCES;
+
+===============================================================================
+WEEK 10 – PL/SQL FUNDAMENTALS
+===============================================================================
+
+-- Anonymous block, variables, constants, assignment and DBMS_OUTPUT.
+DECLARE
+    V_BOOK_COUNT NUMBER(5);
+    C_PROJECT_NAME CONSTANT VARCHAR2(50) := 'ONLINE LIBRARY';
+BEGIN
+    SELECT COUNT(*) INTO V_BOOK_COUNT FROM BOOK;
+    DBMS_OUTPUT.PUT_LINE(C_PROJECT_NAME);
+    DBMS_OUTPUT.PUT_LINE('Total book titles: ' || V_BOOK_COUNT);
+END;
+/
+
+-- IF / ELSIF / ELSE.
+DECLARE
+    V_MEMBER_STATUS MEMBER.STATUS%TYPE;
+    V_MEMBER_ID NUMBER := 1;
+BEGIN
+    SELECT STATUS INTO V_MEMBER_STATUS
+    FROM MEMBER WHERE MEMBER_ID = V_MEMBER_ID;
+
+    IF V_MEMBER_STATUS = 'ACTIVE' THEN
+        DBMS_OUTPUT.PUT_LINE('Member can borrow books.');
+    ELSIF V_MEMBER_STATUS = 'SUSPENDED' THEN
+        DBMS_OUTPUT.PUT_LINE('Member borrowing is suspended.');
+    ELSE
+        DBMS_OUTPUT.PUT_LINE('Member is inactive.');
+    END IF;
+END;
+/
+
+-- CASE statement.
+DECLARE
+    V_COPY_STATUS BOOK_COPY.COPY_STATUS%TYPE;
+    V_COPY_ID NUMBER := 1;
+BEGIN
+    SELECT COPY_STATUS INTO V_COPY_STATUS
+    FROM BOOK_COPY WHERE COPY_ID = V_COPY_ID;
+
+    CASE V_COPY_STATUS
+      WHEN 'AVAILABLE' THEN DBMS_OUTPUT.PUT_LINE('Copy can be issued.');
+      WHEN 'ISSUED' THEN DBMS_OUTPUT.PUT_LINE('Copy is already issued.');
+      WHEN 'DAMAGED' THEN DBMS_OUTPUT.PUT_LINE('Copy is damaged.');
+      ELSE DBMS_OUTPUT.PUT_LINE('Copy cannot be circulated.');
+    END CASE;
+END;
+/
+
+-- Basic LOOP with EXIT.
+DECLARE
+    V_COUNTER NUMBER := 1;
+BEGIN
+    LOOP
+        DBMS_OUTPUT.PUT_LINE('Loop iteration ' || V_COUNTER);
+        V_COUNTER := V_COUNTER + 1;
+        EXIT WHEN V_COUNTER > 5;
+    END LOOP;
+END;
+/
+
+-- WHILE loop.
+DECLARE
+    V_COUNTER NUMBER := 1;
+BEGIN
+    WHILE V_COUNTER <= 5 LOOP
+        DBMS_OUTPUT.PUT_LINE('While iteration ' || V_COUNTER);
+        V_COUNTER := V_COUNTER + 1;
+    END LOOP;
+END;
+/
+
+-- FOR loop.
+BEGIN
+    FOR I IN 1..5 LOOP
+        DBMS_OUTPUT.PUT_LINE('For iteration ' || I);
+    END LOOP;
+END;
+/
+
+-- Nested block and embedded SQL.
+DECLARE
+    V_TOTAL NUMBER;
+BEGIN
+    SELECT COUNT(*) INTO V_TOTAL FROM BOOK;
+    DBMS_OUTPUT.PUT_LINE('Book titles: ' || V_TOTAL);
+
+    DECLARE
+        V_AVAILABLE NUMBER;
+    BEGIN
+        SELECT COUNT(*) INTO V_AVAILABLE
+        FROM BOOK_COPY WHERE COPY_STATUS = 'AVAILABLE';
+        DBMS_OUTPUT.PUT_LINE('Available copies: ' || V_AVAILABLE);
+    END;
+END;
+/
+
+-- PL/SQL DML with SQL% attributes.
+DECLARE
+    V_ROWS NUMBER;
+BEGIN
+    UPDATE MEMBER
+    SET PHONE = '9000099999'
+    WHERE MEMBER_ID = 1;
+
+    V_ROWS := SQL%ROWCOUNT;
+    DBMS_OUTPUT.PUT_LINE('Rows updated: ' || V_ROWS);
+    ROLLBACK;
+END;
+/
+
+===============================================================================
+WEEK 11 – CURSORS AND EXCEPTION HANDLING
+===============================================================================
+
+-- Implicit cursor.
+BEGIN
+    UPDATE BOOK_COPY
+    SET LOCATION_CODE = 'RACK-A1'
+    WHERE BOOK_ID = 1;
+
+    DBMS_OUTPUT.PUT_LINE('Rows affected: ' || SQL%ROWCOUNT);
+    ROLLBACK;
+END;
+/
+
+-- Explicit cursor.
+DECLARE
+    CURSOR C_AVAILABLE IS
+      SELECT ACCESSION_NO, BOOK_ID
+      FROM BOOK_COPY
+      WHERE COPY_STATUS = 'AVAILABLE'
+      ORDER BY ACCESSION_NO;
+    V_ACCESSION BOOK_COPY.ACCESSION_NO%TYPE;
+    V_BOOK_ID BOOK_COPY.BOOK_ID%TYPE;
+BEGIN
+    OPEN C_AVAILABLE;
+    LOOP
+        FETCH C_AVAILABLE INTO V_ACCESSION, V_BOOK_ID;
+        EXIT WHEN C_AVAILABLE%NOTFOUND;
+        DBMS_OUTPUT.PUT_LINE(V_ACCESSION || ' belongs to book ' || V_BOOK_ID);
+    END LOOP;
+    CLOSE C_AVAILABLE;
+END;
+/
+
+-- Cursor FOR loop.
+BEGIN
+    FOR R IN
+      (SELECT MEMBER_NO, FIRST_NAME, STATUS
+       FROM MEMBER ORDER BY MEMBER_NO)
+    LOOP
+        DBMS_OUTPUT.PUT_LINE(R.MEMBER_NO || ' - ' ||
+                             R.FIRST_NAME || ' - ' || R.STATUS);
+    END LOOP;
+END;
+/
+
+-- Parameterized cursor.
+DECLARE
+    CURSOR C_MEMBER_ISSUES(P_MEMBER_ID NUMBER) IS
+      SELECT ISSUE_ID, ISSUE_DATE, DUE_DATE, ISSUE_STATUS
+      FROM BOOK_ISSUE
+      WHERE MEMBER_ID = P_MEMBER_ID
+      ORDER BY ISSUE_DATE;
+BEGIN
+    FOR R IN C_MEMBER_ISSUES(1) LOOP
+        DBMS_OUTPUT.PUT_LINE('Issue ' || R.ISSUE_ID ||
+                             ', due ' || TO_CHAR(R.DUE_DATE,'DD-MON-YYYY'));
+    END LOOP;
+END;
+/
+
+-- Cursor variable (REF CURSOR).
+DECLARE
+    TYPE T_BOOK_CURSOR IS REF CURSOR;
+    V_BOOK_CURSOR T_BOOK_CURSOR;
+    V_TITLE BOOK.TITLE%TYPE;
+BEGIN
+    OPEN V_BOOK_CURSOR FOR
+      SELECT TITLE FROM BOOK ORDER BY TITLE;
+    LOOP
+        FETCH V_BOOK_CURSOR INTO V_TITLE;
+        EXIT WHEN V_BOOK_CURSOR%NOTFOUND;
+        DBMS_OUTPUT.PUT_LINE(V_TITLE);
+    END LOOP;
+    CLOSE V_BOOK_CURSOR;
+END;
+/
+
+-- NO_DATA_FOUND and TOO_MANY_ROWS handling.
+DECLARE
+    V_TITLE BOOK.TITLE%TYPE;
+BEGIN
+    SELECT TITLE INTO V_TITLE
+    FROM BOOK WHERE BOOK_ID = 99999;
+    DBMS_OUTPUT.PUT_LINE(V_TITLE);
+EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+      DBMS_OUTPUT.PUT_LINE('No book found for the supplied ID.');
+    WHEN TOO_MANY_ROWS THEN
+      DBMS_OUTPUT.PUT_LINE('More than one book matched the query.');
+    WHEN OTHERS THEN
+      DBMS_OUTPUT.PUT_LINE('Unexpected error: ' || SQLERRM);
+      RAISE;
+END;
+/
+
+-- User-defined exception.
+DECLARE
+    E_MEMBER_NOT_ACTIVE EXCEPTION;
+    V_STATUS MEMBER.STATUS%TYPE;
+BEGIN
+    SELECT STATUS INTO V_STATUS FROM MEMBER WHERE MEMBER_ID = 4;
+    IF V_STATUS <> 'ACTIVE' THEN
+        RAISE E_MEMBER_NOT_ACTIVE;
+    END IF;
+    DBMS_OUTPUT.PUT_LINE('Member is eligible.');
+EXCEPTION
+    WHEN E_MEMBER_NOT_ACTIVE THEN
+      DBMS_OUTPUT.PUT_LINE('Issue rejected: member is not active.');
+END;
+/
+
+===============================================================================
+WEEK 12 – TRANSACTIONS AND DATA INTEGRITY
+===============================================================================
+
+-- SAVEPOINT, ROLLBACK TO SAVEPOINT and COMMIT.
+SAVEPOINT W12_START;
+UPDATE MEMBER SET PHONE = '9111111111' WHERE MEMBER_ID = 1;
+SAVEPOINT AFTER_PHONE;
+UPDATE MEMBER SET STATUS = 'SUSPENDED' WHERE MEMBER_ID = 1;
+ROLLBACK TO AFTER_PHONE;
+SELECT MEMBER_ID, PHONE, STATUS FROM MEMBER WHERE MEMBER_ID = 1;
+ROLLBACK TO W12_START;
+COMMIT;
+
+-- Transaction validation: verify no copy has more than one active issue.
+SELECT COPY_ID, COUNT(*) AS ACTIVE_ISSUES
+FROM BOOK_ISSUE
+WHERE ISSUE_STATUS = 'ISSUED'
+GROUP BY COPY_ID
+HAVING COUNT(*) > 1;
+
+-- Verify copy status matches active issue records.
+SELECT c.COPY_ID, c.ACCESSION_NO, c.COPY_STATUS,
+       COUNT(i.ISSUE_ID) AS ACTIVE_ISSUE_COUNT
+FROM BOOK_COPY c
+LEFT JOIN BOOK_ISSUE i
+  ON i.COPY_ID = c.COPY_ID AND i.ISSUE_STATUS = 'ISSUED'
+GROUP BY c.COPY_ID, c.ACCESSION_NO, c.COPY_STATUS
+HAVING (c.COPY_STATUS = 'ISSUED' AND COUNT(i.ISSUE_ID) <> 1)
+    OR (c.COPY_STATUS <> 'ISSUED' AND COUNT(i.ISSUE_ID) > 0);
+
+-- Atomic issue workflow demonstration using a PL/SQL transaction.
+-- Requires an active member, available copy and active librarian account.
+DECLARE
+    V_MEMBER_STATUS MEMBER.STATUS%TYPE;
+    V_COPY_STATUS BOOK_COPY.COPY_STATUS%TYPE;
+    V_ACTIVE_COUNT NUMBER;
+    V_MAX_LOANS NUMBER;
+    V_LOAN_DAYS NUMBER;
+    V_ISSUE_ID NUMBER;
+BEGIN
+    SELECT STATUS INTO V_MEMBER_STATUS
+    FROM MEMBER WHERE MEMBER_ID = 1 FOR UPDATE;
+
+    IF V_MEMBER_STATUS <> 'ACTIVE' THEN
+        RAISE_APPLICATION_ERROR(-20001,'Member is not active.');
+    END IF;
+
+    SELECT COPY_STATUS INTO V_COPY_STATUS
+    FROM BOOK_COPY WHERE COPY_ID = 1 FOR UPDATE;
+
+    IF V_COPY_STATUS <> 'AVAILABLE' THEN
+        RAISE_APPLICATION_ERROR(-20002,'Copy is not available.');
+    END IF;
+
+    SELECT COUNT(*) INTO V_ACTIVE_COUNT
+    FROM BOOK_ISSUE
+    WHERE MEMBER_ID = 1 AND ISSUE_STATUS = 'ISSUED';
+
+    SELECT MAX_ACTIVE_LOANS, LOAN_DAYS
+    INTO V_MAX_LOANS, V_LOAN_DAYS
+    FROM LIBRARY_POLICY
+    WHERE ACTIVE_FLAG = 'Y'
+      AND EFFECTIVE_FROM = (SELECT MAX(EFFECTIVE_FROM)
+                            FROM LIBRARY_POLICY
+                            WHERE ACTIVE_FLAG = 'Y');
+
+    IF V_ACTIVE_COUNT >= V_MAX_LOANS THEN
+        RAISE_APPLICATION_ERROR(-20003,'Borrowing limit exceeded.');
+    END IF;
+
+    SELECT NVL(MAX(ISSUE_ID),0)+1 INTO V_ISSUE_ID FROM BOOK_ISSUE;
+
+    INSERT INTO BOOK_ISSUE
+      (ISSUE_ID,MEMBER_ID,COPY_ID,ISSUE_DATE,DUE_DATE,ISSUED_BY,ISSUE_STATUS)
+    VALUES
+      (V_ISSUE_ID,1,1,TRUNC(SYSDATE),TRUNC(SYSDATE)+V_LOAN_DAYS,2,'ISSUED');
+
+    UPDATE BOOK_COPY SET COPY_STATUS = 'ISSUED' WHERE COPY_ID = 1;
+    COMMIT;
+    DBMS_OUTPUT.PUT_LINE('Book issued. Issue ID: ' || V_ISSUE_ID);
+EXCEPTION
+    WHEN OTHERS THEN
+      ROLLBACK;
+      DBMS_OUTPUT.PUT_LINE('Issue failed: ' || SQLERRM);
+      RAISE;
+END;
+/
+
+-- Return workflow demonstration. This uses the latest active issue for copy 1.
+-- Run only if copy 1 currently has an active issue.
+DECLARE
+    V_ISSUE_ID NUMBER;
+    V_DUE_DATE DATE;
+    V_OVERDUE_DAYS NUMBER;
+    V_FINE_RATE NUMBER(8,2);
+    V_FINE_AMOUNT NUMBER(10,2);
+    V_RETURN_ID NUMBER;
+    V_FINE_ID NUMBER;
+BEGIN
+    SELECT ISSUE_ID, DUE_DATE
+    INTO V_ISSUE_ID, V_DUE_DATE
+    FROM BOOK_ISSUE
+    WHERE COPY_ID = 1 AND ISSUE_STATUS = 'ISSUED'
+    FOR UPDATE;
+
+    V_OVERDUE_DAYS := GREATEST(TRUNC(SYSDATE)-TRUNC(V_DUE_DATE),0);
+
+    SELECT FINE_PER_DAY INTO V_FINE_RATE
+    FROM LIBRARY_POLICY
+    WHERE ACTIVE_FLAG = 'Y'
+      AND EFFECTIVE_FROM = (SELECT MAX(EFFECTIVE_FROM)
+                            FROM LIBRARY_POLICY
+                            WHERE ACTIVE_FLAG = 'Y');
+
+    SELECT NVL(MAX(RETURN_ID),0)+1 INTO V_RETURN_ID FROM BOOK_RETURN;
+    INSERT INTO BOOK_RETURN
+      (RETURN_ID,ISSUE_ID,RETURN_DATE,RECEIVED_BY,COPY_CONDITION)
+    VALUES
+      (V_RETURN_ID,V_ISSUE_ID,TRUNC(SYSDATE),2,'GOOD');
+
+    UPDATE BOOK_ISSUE SET ISSUE_STATUS = 'RETURNED'
+    WHERE ISSUE_ID = V_ISSUE_ID;
+
+    UPDATE BOOK_COPY SET COPY_STATUS = 'AVAILABLE'
+    WHERE COPY_ID = 1;
+
+    V_FINE_AMOUNT := V_OVERDUE_DAYS * V_FINE_RATE;
+    IF V_FINE_AMOUNT > 0 THEN
+        SELECT NVL(MAX(FINE_ID),0)+1 INTO V_FINE_ID FROM FINE;
+        INSERT INTO FINE
+          (FINE_ID,ISSUE_ID,ASSESSED_DATE,OVERDUE_DAYS,AMOUNT,FINE_STATUS)
+        VALUES
+          (V_FINE_ID,V_ISSUE_ID,TRUNC(SYSDATE),V_OVERDUE_DAYS,
+           V_FINE_AMOUNT,'UNPAID');
+    END IF;
+
+    COMMIT;
+    DBMS_OUTPUT.PUT_LINE('Return completed. Fine: ' || V_FINE_AMOUNT);
+EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+      ROLLBACK;
+      DBMS_OUTPUT.PUT_LINE('No active issue found for this copy.');
+    WHEN TOO_MANY_ROWS THEN
+      ROLLBACK;
+      RAISE_APPLICATION_ERROR(-20004,'Multiple active issues found.');
+    WHEN OTHERS THEN
+      ROLLBACK;
+      DBMS_OUTPUT.PUT_LINE('Return failed: ' || SQLERRM);
+      RAISE;
+END;
+/
+
+===============================================================================
+WEEK 13 – PROCEDURES, FUNCTIONS AND COMPOSITE TYPES
+===============================================================================
+
+-- Fine calculation function.
+CREATE OR REPLACE FUNCTION FN_CALCULATE_FINE
+ (P_DUE_DATE IN DATE, P_RETURN_DATE IN DATE)
+ RETURN NUMBER
+IS
+    V_OVERDUE_DAYS NUMBER;
+    V_FINE_RATE NUMBER(8,2);
+BEGIN
+    V_OVERDUE_DAYS := GREATEST(TRUNC(P_RETURN_DATE)-TRUNC(P_DUE_DATE),0);
+
+    SELECT FINE_PER_DAY INTO V_FINE_RATE
+    FROM LIBRARY_POLICY
+    WHERE ACTIVE_FLAG = 'Y'
+      AND EFFECTIVE_FROM = (SELECT MAX(EFFECTIVE_FROM)
+                            FROM LIBRARY_POLICY
+                            WHERE ACTIVE_FLAG = 'Y');
+
+    RETURN V_OVERDUE_DAYS * V_FINE_RATE;
+EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+      RETURN 0;
+END;
+/
+
+-- Outstanding fine function.
+CREATE OR REPLACE FUNCTION FN_FINE_BALANCE(P_FINE_ID IN NUMBER)
+ RETURN NUMBER
+IS
+    V_FINE_AMOUNT NUMBER(10,2);
+    V_PAID_AMOUNT NUMBER(10,2);
+BEGIN
+    SELECT AMOUNT INTO V_FINE_AMOUNT
+    FROM FINE WHERE FINE_ID = P_FINE_ID;
+
+    SELECT NVL(SUM(AMOUNT),0) INTO V_PAID_AMOUNT
+    FROM FINE_PAYMENT WHERE FINE_ID = P_FINE_ID;
+
+    RETURN V_FINE_AMOUNT - V_PAID_AMOUNT;
+EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+      RETURN 0;
+END;
+/
+
+-- Register member procedure.
+CREATE OR REPLACE PROCEDURE PRC_REGISTER_MEMBER
+ (P_MEMBER_NO IN VARCHAR2,
+  P_FIRST_NAME IN VARCHAR2,
+  P_LAST_NAME IN VARCHAR2,
+  P_MEMBER_TYPE IN VARCHAR2,
+  P_DEPARTMENT IN VARCHAR2,
+  P_EMAIL IN VARCHAR2,
+  P_PHONE IN VARCHAR2)
+IS
+    V_NEW_ID NUMBER;
+BEGIN
+    SELECT NVL(MAX(MEMBER_ID),0)+1 INTO V_NEW_ID FROM MEMBER;
+
+    INSERT INTO MEMBER
+      (MEMBER_ID,MEMBER_NO,FIRST_NAME,LAST_NAME,MEMBER_TYPE,DEPARTMENT,
+       EMAIL,PHONE,JOIN_DATE,STATUS)
+    VALUES
+      (V_NEW_ID,P_MEMBER_NO,P_FIRST_NAME,P_LAST_NAME,P_MEMBER_TYPE,
+       P_DEPARTMENT,P_EMAIL,P_PHONE,SYSDATE,'ACTIVE');
+
+    DBMS_OUTPUT.PUT_LINE('Member registered. ID: ' || V_NEW_ID);
+EXCEPTION
+    WHEN DUP_VAL_ON_INDEX THEN
+      RAISE_APPLICATION_ERROR(-20010,'Member number or email already exists.');
+END;
+/
+
+-- Add a physical book copy.
+CREATE OR REPLACE PROCEDURE PRC_ADD_BOOK_COPY
+ (P_BOOK_ID IN NUMBER,
+  P_ACCESSION_NO IN VARCHAR2,
+  P_LOCATION_CODE IN VARCHAR2)
+IS
+    V_COPY_ID NUMBER;
+BEGIN
+    SELECT NVL(MAX(COPY_ID),0)+1 INTO V_COPY_ID FROM BOOK_COPY;
+    INSERT INTO BOOK_COPY
+      (COPY_ID,BOOK_ID,ACCESSION_NO,LOCATION_CODE,COPY_STATUS,ACQUIRED_DATE)
+    VALUES
+      (V_COPY_ID,P_BOOK_ID,P_ACCESSION_NO,P_LOCATION_CODE,'AVAILABLE',SYSDATE);
+    DBMS_OUTPUT.PUT_LINE('Copy registered. ID: ' || V_COPY_ID);
+END;
+/
+
+-- Issue book procedure. Sequence-generated IDs are introduced in Week 14;
+-- this procedure is replaced in Week 14 integration to use SEQ_BOOK_ISSUE.
+CREATE OR REPLACE PROCEDURE PRC_ISSUE_BOOK
+ (P_MEMBER_ID IN NUMBER,
+  P_COPY_ID IN NUMBER,
+  P_STAFF_USER_ID IN NUMBER)
+IS
+    V_MEMBER_STATUS VARCHAR2(15);
+    V_COPY_STATUS VARCHAR2(15);
+    V_ACTIVE_COUNT NUMBER;
+    V_MAX_LOANS NUMBER;
+    V_LOAN_DAYS NUMBER;
+    V_ISSUE_ID NUMBER;
+BEGIN
+    SELECT STATUS INTO V_MEMBER_STATUS
+    FROM MEMBER WHERE MEMBER_ID = P_MEMBER_ID FOR UPDATE;
+
+    IF V_MEMBER_STATUS <> 'ACTIVE' THEN
+      RAISE_APPLICATION_ERROR(-20011,'Member is not active.');
+    END IF;
+
+    SELECT COPY_STATUS INTO V_COPY_STATUS
+    FROM BOOK_COPY WHERE COPY_ID = P_COPY_ID FOR UPDATE;
+
+    IF V_COPY_STATUS <> 'AVAILABLE' THEN
+      RAISE_APPLICATION_ERROR(-20012,'Selected copy is not available.');
+    END IF;
+
+    SELECT COUNT(*) INTO V_ACTIVE_COUNT
+    FROM BOOK_ISSUE
+    WHERE MEMBER_ID = P_MEMBER_ID AND ISSUE_STATUS = 'ISSUED';
+
+    SELECT MAX_ACTIVE_LOANS, LOAN_DAYS
+    INTO V_MAX_LOANS, V_LOAN_DAYS
+    FROM LIBRARY_POLICY
+    WHERE ACTIVE_FLAG = 'Y'
+      AND EFFECTIVE_FROM = (SELECT MAX(EFFECTIVE_FROM)
+                            FROM LIBRARY_POLICY
+                            WHERE ACTIVE_FLAG = 'Y');
+
+    IF V_ACTIVE_COUNT >= V_MAX_LOANS THEN
+      RAISE_APPLICATION_ERROR(-20013,'Member borrowing limit exceeded.');
+    END IF;
+
+    SELECT NVL(MAX(ISSUE_ID),0)+1 INTO V_ISSUE_ID FROM BOOK_ISSUE;
+
+    INSERT INTO BOOK_ISSUE
+      (ISSUE_ID,MEMBER_ID,COPY_ID,ISSUE_DATE,DUE_DATE,ISSUED_BY,ISSUE_STATUS)
+    VALUES
+      (V_ISSUE_ID,P_MEMBER_ID,P_COPY_ID,TRUNC(SYSDATE),
+       TRUNC(SYSDATE)+V_LOAN_DAYS,P_STAFF_USER_ID,'ISSUED');
+
+    UPDATE BOOK_COPY SET COPY_STATUS = 'ISSUED'
+    WHERE COPY_ID = P_COPY_ID;
+
+    COMMIT;
+    DBMS_OUTPUT.PUT_LINE('Issue successful. Issue ID: ' || V_ISSUE_ID);
+EXCEPTION
+    WHEN OTHERS THEN
+      ROLLBACK;
+      RAISE;
+END;
+/
+
+-- Return book procedure.
+CREATE OR REPLACE PROCEDURE PRC_RETURN_BOOK
+ (P_COPY_ID IN NUMBER,
+  P_RECEIVED_BY IN NUMBER,
+  P_COPY_CONDITION IN VARCHAR2 DEFAULT 'GOOD')
+IS
+    V_ISSUE_ID NUMBER;
+    V_DUE_DATE DATE;
+    V_DAYS NUMBER;
+    V_FINE NUMBER(10,2);
+    V_RETURN_ID NUMBER;
+    V_FINE_ID NUMBER;
+BEGIN
+    SELECT ISSUE_ID,DUE_DATE INTO V_ISSUE_ID,V_DUE_DATE
+    FROM BOOK_ISSUE
+    WHERE COPY_ID = P_COPY_ID AND ISSUE_STATUS = 'ISSUED'
+    FOR UPDATE;
+
+    V_DAYS := GREATEST(TRUNC(SYSDATE)-TRUNC(V_DUE_DATE),0);
+    V_FINE := FN_CALCULATE_FINE(V_DUE_DATE,SYSDATE);
+
+    SELECT NVL(MAX(RETURN_ID),0)+1 INTO V_RETURN_ID FROM BOOK_RETURN;
+    INSERT INTO BOOK_RETURN
+      (RETURN_ID,ISSUE_ID,RETURN_DATE,RECEIVED_BY,COPY_CONDITION)
+    VALUES
+      (V_RETURN_ID,V_ISSUE_ID,TRUNC(SYSDATE),P_RECEIVED_BY,P_COPY_CONDITION);
+
+    UPDATE BOOK_ISSUE SET ISSUE_STATUS = 'RETURNED'
+    WHERE ISSUE_ID = V_ISSUE_ID;
+
+    IF P_COPY_CONDITION = 'GOOD' THEN
+      UPDATE BOOK_COPY SET COPY_STATUS = 'AVAILABLE'
+      WHERE COPY_ID = P_COPY_ID;
+    ELSIF P_COPY_CONDITION = 'DAMAGED' THEN
+      UPDATE BOOK_COPY SET COPY_STATUS = 'DAMAGED'
+      WHERE COPY_ID = P_COPY_ID;
+    ELSE
+      UPDATE BOOK_COPY SET COPY_STATUS = 'LOST'
+      WHERE COPY_ID = P_COPY_ID;
+    END IF;
+
+    IF V_FINE > 0 THEN
+      SELECT NVL(MAX(FINE_ID),0)+1 INTO V_FINE_ID FROM FINE;
+      INSERT INTO FINE
+        (FINE_ID,ISSUE_ID,ASSESSED_DATE,OVERDUE_DAYS,AMOUNT,FINE_STATUS)
+      VALUES
+        (V_FINE_ID,V_ISSUE_ID,SYSDATE,V_DAYS,V_FINE,'UNPAID');
+    END IF;
+
+    COMMIT;
+    DBMS_OUTPUT.PUT_LINE('Return completed. Fine amount: ' || V_FINE);
+EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+      ROLLBACK;
+      RAISE_APPLICATION_ERROR(-20014,'No active issue found for this copy.');
+    WHEN OTHERS THEN
+      ROLLBACK;
+      RAISE;
+END;
+/
+
+-- Record fine payment procedure.
+CREATE OR REPLACE PROCEDURE PRC_RECORD_FINE_PAYMENT
+ (P_FINE_ID IN NUMBER,
+  P_AMOUNT IN NUMBER,
+  P_PAYMENT_MODE IN VARCHAR2,
+  P_REFERENCE_NO IN VARCHAR2,
+  P_RECEIVED_BY IN NUMBER)
+IS
+    V_BALANCE NUMBER(10,2);
+    V_PAYMENT_ID NUMBER;
+BEGIN
+    V_BALANCE := FN_FINE_BALANCE(P_FINE_ID);
+
+    IF P_AMOUNT <= 0 THEN
+      RAISE_APPLICATION_ERROR(-20015,'Payment must be greater than zero.');
+    END IF;
+
+    IF P_AMOUNT > V_BALANCE THEN
+      RAISE_APPLICATION_ERROR(-20016,'Payment exceeds outstanding balance.');
+    END IF;
+
+    SELECT NVL(MAX(PAYMENT_ID),0)+1 INTO V_PAYMENT_ID FROM FINE_PAYMENT;
+    INSERT INTO FINE_PAYMENT
+      (PAYMENT_ID,FINE_ID,PAYMENT_DATE,AMOUNT,PAYMENT_MODE,
+       REFERENCE_NO,RECEIVED_BY)
+    VALUES
+      (V_PAYMENT_ID,P_FINE_ID,SYSDATE,P_AMOUNT,P_PAYMENT_MODE,
+       P_REFERENCE_NO,P_RECEIVED_BY);
+
+    IF P_AMOUNT = V_BALANCE THEN
+      UPDATE FINE SET FINE_STATUS = 'PAID' WHERE FINE_ID = P_FINE_ID;
+    ELSE
+      UPDATE FINE SET FINE_STATUS = 'PARTIAL' WHERE FINE_ID = P_FINE_ID;
+    END IF;
+
+    COMMIT;
+END;
+/
+
+-- Composite types: RECORD and collection.
+DECLARE
+    TYPE T_MEMBER_REC IS RECORD (
+      MEMBER_NO MEMBER.MEMBER_NO%TYPE,
+      MEMBER_NAME VARCHAR2(170),
+      MEMBER_STATUS MEMBER.STATUS%TYPE
+    );
+    V_MEMBER T_MEMBER_REC;
+
+    TYPE T_MEMBER_LIST IS TABLE OF T_MEMBER_REC INDEX BY BINARY_INTEGER;
+    V_MEMBERS T_MEMBER_LIST;
+    V_INDEX NUMBER := 0;
+BEGIN
+    FOR R IN (SELECT MEMBER_NO,FIRST_NAME,STATUS FROM MEMBER ORDER BY MEMBER_NO) LOOP
+      V_INDEX := V_INDEX + 1;
+      V_MEMBERS(V_INDEX).MEMBER_NO := R.MEMBER_NO;
+      V_MEMBERS(V_INDEX).MEMBER_NAME := R.FIRST_NAME;
+      V_MEMBERS(V_INDEX).MEMBER_STATUS := R.STATUS;
+    END LOOP;
+
+    FOR I IN 1..V_INDEX LOOP
+      DBMS_OUTPUT.PUT_LINE(V_MEMBERS(I).MEMBER_NO || ' ' ||
+                           V_MEMBERS(I).MEMBER_NAME || ' ' ||
+                           V_MEMBERS(I).MEMBER_STATUS);
+    END LOOP;
+END;
+/
+
+===============================================================================
+WEEK 14 – PACKAGES, TRIGGERS, SECURITY AND INTEGRATION
+===============================================================================
+
+-- Sequences for all generated primary keys.
+CREATE SEQUENCE SEQ_CATEGORY START WITH 100 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_PUBLISHER START WITH 100 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_AUTHOR START WITH 100 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_MEMBER START WITH 100 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_ROLE START WITH 100 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_BOOK START WITH 100 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_COPY START WITH 100 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_USER START WITH 100 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_POLICY START WITH 100 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_ISSUE START WITH 100 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_RETURN START WITH 100 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_FINE START WITH 100 INCREMENT BY 1 NOCACHE;
+CREATE SEQUENCE SEQ_PAYMENT START WITH 100 INCREMENT BY 1 NOCACHE;
+
+-- BEFORE INSERT key-generation triggers. Use sequences for future inserts.
+CREATE OR REPLACE TRIGGER TRG_CATEGORY_BI
+BEFORE INSERT ON CATEGORY FOR EACH ROW
+BEGIN
+  IF :NEW.CATEGORY_ID IS NULL THEN
+    SELECT SEQ_CATEGORY.NEXTVAL INTO :NEW.CATEGORY_ID FROM DUAL;
+  END IF;
+END;
+/
+CREATE OR REPLACE TRIGGER TRG_PUBLISHER_BI
+BEFORE INSERT ON PUBLISHER FOR EACH ROW
+BEGIN
+  IF :NEW.PUBLISHER_ID IS NULL THEN
+    SELECT SEQ_PUBLISHER.NEXTVAL INTO :NEW.PUBLISHER_ID FROM DUAL;
+  END IF;
+END;
+/
+CREATE OR REPLACE TRIGGER TRG_AUTHOR_BI
+BEFORE INSERT ON AUTHOR FOR EACH ROW
+BEGIN
+  IF :NEW.AUTHOR_ID IS NULL THEN
+    SELECT SEQ_AUTHOR.NEXTVAL INTO :NEW.AUTHOR_ID FROM DUAL;
+  END IF;
+END;
+/
+CREATE OR REPLACE TRIGGER TRG_MEMBER_BI
+BEFORE INSERT ON MEMBER FOR EACH ROW
+BEGIN
+  IF :NEW.MEMBER_ID IS NULL THEN
+    SELECT SEQ_MEMBER.NEXTVAL INTO :NEW.MEMBER_ID FROM DUAL;
+  END IF;
+  IF :NEW.JOIN_DATE IS NULL THEN :NEW.JOIN_DATE := SYSDATE; END IF;
+  IF :NEW.STATUS IS NULL THEN :NEW.STATUS := 'ACTIVE'; END IF;
+END;
+/
+CREATE OR REPLACE TRIGGER TRG_ROLE_BI
+BEFORE INSERT ON APP_ROLE FOR EACH ROW
+BEGIN
+  IF :NEW.ROLE_ID IS NULL THEN
+    SELECT SEQ_ROLE.NEXTVAL INTO :NEW.ROLE_ID FROM DUAL;
+  END IF;
+END;
+/
+CREATE OR REPLACE TRIGGER TRG_BOOK_BI
+BEFORE INSERT ON BOOK FOR EACH ROW
+BEGIN
+  IF :NEW.BOOK_ID IS NULL THEN
+    SELECT SEQ_BOOK.NEXTVAL INTO :NEW.BOOK_ID FROM DUAL;
+  END IF;
+END;
+/
+CREATE OR REPLACE TRIGGER TRG_COPY_BI
+BEFORE INSERT ON BOOK_COPY FOR EACH ROW
+BEGIN
+  IF :NEW.COPY_ID IS NULL THEN
+    SELECT SEQ_COPY.NEXTVAL INTO :NEW.COPY_ID FROM DUAL;
+  END IF;
+  IF :NEW.COPY_STATUS IS NULL THEN :NEW.COPY_STATUS := 'AVAILABLE'; END IF;
+END;
+/
+CREATE OR REPLACE TRIGGER TRG_USER_BI
+BEFORE INSERT ON USER_ACCOUNT FOR EACH ROW
+BEGIN
+  IF :NEW.USER_ID IS NULL THEN
+    SELECT SEQ_USER.NEXTVAL INTO :NEW.USER_ID FROM DUAL;
+  END IF;
+  IF :NEW.CREATED_DATE IS NULL THEN :NEW.CREATED_DATE := SYSDATE; END IF;
+END;
+/
+CREATE OR REPLACE TRIGGER TRG_POLICY_BI
+BEFORE INSERT ON LIBRARY_POLICY FOR EACH ROW
+BEGIN
+  IF :NEW.POLICY_ID IS NULL THEN
+    SELECT SEQ_POLICY.NEXTVAL INTO :NEW.POLICY_ID FROM DUAL;
+  END IF;
+END;
+/
+CREATE OR REPLACE TRIGGER TRG_ISSUE_BI
+BEFORE INSERT ON BOOK_ISSUE FOR EACH ROW
+BEGIN
+  IF :NEW.ISSUE_ID IS NULL THEN
+    SELECT SEQ_ISSUE.NEXTVAL INTO :NEW.ISSUE_ID FROM DUAL;
+  END IF;
+  IF :NEW.ISSUE_DATE IS NULL THEN :NEW.ISSUE_DATE := SYSDATE; END IF;
+END;
+/
+CREATE OR REPLACE TRIGGER TRG_RETURN_BI
+BEFORE INSERT ON BOOK_RETURN FOR EACH ROW
+BEGIN
+  IF :NEW.RETURN_ID IS NULL THEN
+    SELECT SEQ_RETURN.NEXTVAL INTO :NEW.RETURN_ID FROM DUAL;
+  END IF;
+  IF :NEW.RETURN_DATE IS NULL THEN :NEW.RETURN_DATE := SYSDATE; END IF;
+END;
+/
+CREATE OR REPLACE TRIGGER TRG_FINE_BI
+BEFORE INSERT ON FINE FOR EACH ROW
+BEGIN
+  IF :NEW.FINE_ID IS NULL THEN
+    SELECT SEQ_FINE.NEXTVAL INTO :NEW.FINE_ID FROM DUAL;
+  END IF;
+END;
+/
+CREATE OR REPLACE TRIGGER TRG_PAYMENT_BI
+BEFORE INSERT ON FINE_PAYMENT FOR EACH ROW
+BEGIN
+  IF :NEW.PAYMENT_ID IS NULL THEN
+    SELECT SEQ_PAYMENT.NEXTVAL INTO :NEW.PAYMENT_ID FROM DUAL;
+  END IF;
+END;
+/
+
+-- Audit table and trigger for member changes.
+CREATE TABLE MEMBER_AUDIT (
+    AUDIT_ID       NUMBER(10) NOT NULL,
+    MEMBER_ID      NUMBER(10),
+    ACTION_TYPE    VARCHAR2(10),
+    OLD_STATUS     VARCHAR2(15),
+    NEW_STATUS     VARCHAR2(15),
+    ACTION_DATE    DATE DEFAULT SYSDATE,
+    ACTION_USER    VARCHAR2(30)
+);
+ALTER TABLE MEMBER_AUDIT ADD CONSTRAINT PK_MEMBER_AUDIT PRIMARY KEY (AUDIT_ID);
+CREATE SEQUENCE SEQ_MEMBER_AUDIT START WITH 1 INCREMENT BY 1 NOCACHE;
+
+CREATE OR REPLACE TRIGGER TRG_MEMBER_AUDIT
+AFTER UPDATE OF STATUS ON MEMBER
+FOR EACH ROW
+BEGIN
+  INSERT INTO MEMBER_AUDIT
+    (AUDIT_ID,MEMBER_ID,ACTION_TYPE,OLD_STATUS,NEW_STATUS,ACTION_DATE,ACTION_USER)
+  VALUES
+    (SEQ_MEMBER_AUDIT.NEXTVAL,:OLD.MEMBER_ID,'UPDATE',
+     :OLD.STATUS,:NEW.STATUS,SYSDATE,USER);
+END;
+/
+
+-- Payment validation trigger: prevent cumulative payment beyond fine amount.
+CREATE OR REPLACE TRIGGER TRG_PAYMENT_VALIDATE
+BEFORE INSERT ON FINE_PAYMENT
+FOR EACH ROW
+DECLARE
+    V_FINE_AMOUNT NUMBER(10,2);
+    V_ALREADY_PAID NUMBER(10,2);
+BEGIN
+    SELECT AMOUNT INTO V_FINE_AMOUNT
+    FROM FINE WHERE FINE_ID = :NEW.FINE_ID FOR UPDATE;
+
+    SELECT NVL(SUM(AMOUNT),0) INTO V_ALREADY_PAID
+    FROM FINE_PAYMENT WHERE FINE_ID = :NEW.FINE_ID;
+
+    IF V_ALREADY_PAID + :NEW.AMOUNT > V_FINE_AMOUNT THEN
+      RAISE_APPLICATION_ERROR(-20020,'Payment exceeds fine balance.');
+    END IF;
+END;
+/
+
+-- Package specification: circulation operations.
+CREATE OR REPLACE PACKAGE PKG_CIRCULATION AS
+  PROCEDURE ISSUE_BOOK(P_MEMBER_ID NUMBER, P_COPY_ID NUMBER, P_STAFF_ID NUMBER);
+  PROCEDURE RETURN_BOOK(P_COPY_ID NUMBER, P_STAFF_ID NUMBER,
+                        P_CONDITION VARCHAR2 DEFAULT 'GOOD');
+  PROCEDURE PAY_FINE(P_FINE_ID NUMBER, P_AMOUNT NUMBER, P_MODE VARCHAR2,
+                     P_REFERENCE VARCHAR2, P_STAFF_ID NUMBER);
+END PKG_CIRCULATION;
+/
+
+-- Package body.
+CREATE OR REPLACE PACKAGE BODY PKG_CIRCULATION AS
+
+  PROCEDURE ISSUE_BOOK(P_MEMBER_ID NUMBER, P_COPY_ID NUMBER, P_STAFF_ID NUMBER) IS
+    V_MEMBER_STATUS VARCHAR2(15);
+    V_COPY_STATUS VARCHAR2(15);
+    V_ACTIVE_COUNT NUMBER;
+    V_MAX_LOANS NUMBER;
+    V_LOAN_DAYS NUMBER;
+  BEGIN
+    SELECT STATUS INTO V_MEMBER_STATUS
+    FROM MEMBER WHERE MEMBER_ID = P_MEMBER_ID FOR UPDATE;
+    IF V_MEMBER_STATUS <> 'ACTIVE' THEN
+      RAISE_APPLICATION_ERROR(-20030,'Member is not active.');
+    END IF;
+
+    SELECT COPY_STATUS INTO V_COPY_STATUS
+    FROM BOOK_COPY WHERE COPY_ID = P_COPY_ID FOR UPDATE;
+    IF V_COPY_STATUS <> 'AVAILABLE' THEN
+      RAISE_APPLICATION_ERROR(-20031,'Copy is not available.');
+    END IF;
+
+    SELECT COUNT(*) INTO V_ACTIVE_COUNT
+    FROM BOOK_ISSUE
+    WHERE MEMBER_ID = P_MEMBER_ID AND ISSUE_STATUS = 'ISSUED';
+
+    SELECT MAX_ACTIVE_LOANS, LOAN_DAYS INTO V_MAX_LOANS, V_LOAN_DAYS
+    FROM LIBRARY_POLICY
+    WHERE ACTIVE_FLAG = 'Y'
+      AND EFFECTIVE_FROM = (SELECT MAX(EFFECTIVE_FROM)
+                            FROM LIBRARY_POLICY WHERE ACTIVE_FLAG = 'Y');
+
+    IF V_ACTIVE_COUNT >= V_MAX_LOANS THEN
+      RAISE_APPLICATION_ERROR(-20032,'Maximum active loans reached.');
+    END IF;
+
+    INSERT INTO BOOK_ISSUE
+      (MEMBER_ID,COPY_ID,ISSUE_DATE,DUE_DATE,ISSUED_BY,ISSUE_STATUS)
+    VALUES
+      (P_MEMBER_ID,P_COPY_ID,TRUNC(SYSDATE),
+       TRUNC(SYSDATE)+V_LOAN_DAYS,P_STAFF_ID,'ISSUED');
+
+    UPDATE BOOK_COPY SET COPY_STATUS = 'ISSUED' WHERE COPY_ID = P_COPY_ID;
+    COMMIT;
+  EXCEPTION
+    WHEN OTHERS THEN ROLLBACK; RAISE;
+  END ISSUE_BOOK;
+
+  PROCEDURE RETURN_BOOK(P_COPY_ID NUMBER, P_STAFF_ID NUMBER,
+                        P_CONDITION VARCHAR2 DEFAULT 'GOOD') IS
+    V_ISSUE_ID NUMBER;
+    V_DUE_DATE DATE;
+    V_DAYS NUMBER;
+    V_FINE NUMBER(10,2);
+  BEGIN
+    SELECT ISSUE_ID,DUE_DATE INTO V_ISSUE_ID,V_DUE_DATE
+    FROM BOOK_ISSUE
+    WHERE COPY_ID = P_COPY_ID AND ISSUE_STATUS = 'ISSUED'
+    FOR UPDATE;
+
+    V_DAYS := GREATEST(TRUNC(SYSDATE)-TRUNC(V_DUE_DATE),0);
+    V_FINE := FN_CALCULATE_FINE(V_DUE_DATE,SYSDATE);
+
+    INSERT INTO BOOK_RETURN
+      (ISSUE_ID,RETURN_DATE,RECEIVED_BY,COPY_CONDITION)
+    VALUES
+      (V_ISSUE_ID,SYSDATE,P_STAFF_ID,P_CONDITION);
+
+    UPDATE BOOK_ISSUE SET ISSUE_STATUS = 'RETURNED'
+    WHERE ISSUE_ID = V_ISSUE_ID;
+
+    IF P_CONDITION = 'GOOD' THEN
+      UPDATE BOOK_COPY SET COPY_STATUS = 'AVAILABLE'
+      WHERE COPY_ID = P_COPY_ID;
+    ELSIF P_CONDITION = 'DAMAGED' THEN
+      UPDATE BOOK_COPY SET COPY_STATUS = 'DAMAGED'
+      WHERE COPY_ID = P_COPY_ID;
+    ELSE
+      UPDATE BOOK_COPY SET COPY_STATUS = 'LOST'
+      WHERE COPY_ID = P_COPY_ID;
+    END IF;
+
+    IF V_FINE > 0 THEN
+      INSERT INTO FINE
+        (ISSUE_ID,ASSESSED_DATE,OVERDUE_DAYS,AMOUNT,FINE_STATUS)
+      VALUES
+        (V_ISSUE_ID,SYSDATE,V_DAYS,V_FINE,'UNPAID');
+    END IF;
+    COMMIT;
+  EXCEPTION
+    WHEN OTHERS THEN ROLLBACK; RAISE;
+  END RETURN_BOOK;
+
+  PROCEDURE PAY_FINE(P_FINE_ID NUMBER, P_AMOUNT NUMBER, P_MODE VARCHAR2,
+                     P_REFERENCE VARCHAR2, P_STAFF_ID NUMBER) IS
+    V_BALANCE NUMBER(10,2);
+  BEGIN
+    V_BALANCE := FN_FINE_BALANCE(P_FINE_ID);
+    IF P_AMOUNT <= 0 OR P_AMOUNT > V_BALANCE THEN
+      RAISE_APPLICATION_ERROR(-20033,'Invalid payment amount.');
+    END IF;
+
+    INSERT INTO FINE_PAYMENT
+      (FINE_ID,PAYMENT_DATE,AMOUNT,PAYMENT_MODE,REFERENCE_NO,RECEIVED_BY)
+    VALUES
+      (P_FINE_ID,SYSDATE,P_AMOUNT,P_MODE,P_REFERENCE,P_STAFF_ID);
+
+    IF P_AMOUNT = V_BALANCE THEN
+      UPDATE FINE SET FINE_STATUS = 'PAID' WHERE FINE_ID = P_FINE_ID;
+    ELSE
+      UPDATE FINE SET FINE_STATUS = 'PARTIAL' WHERE FINE_ID = P_FINE_ID;
+    END IF;
+    COMMIT;
+  EXCEPTION
+    WHEN OTHERS THEN ROLLBACK; RAISE;
+  END PAY_FINE;
+
+END PKG_CIRCULATION;
+/
+
+-- Reports package.
+CREATE OR REPLACE PACKAGE PKG_REPORTS AS
+  PROCEDURE SHOW_OVERDUE_BOOKS;
+  PROCEDURE SHOW_INVENTORY_SUMMARY;
+  PROCEDURE SHOW_MEMBER_LOANS(P_MEMBER_ID NUMBER);
+END PKG_REPORTS;
+/
+
+CREATE OR REPLACE PACKAGE BODY PKG_REPORTS AS
+
+  PROCEDURE SHOW_OVERDUE_BOOKS IS
+  BEGIN
+    FOR R IN
+      (SELECT m.MEMBER_NO,m.FIRST_NAME,b.TITLE,i.DUE_DATE
+       FROM BOOK_ISSUE i
+       JOIN MEMBER m ON m.MEMBER_ID = i.MEMBER_ID
+       JOIN BOOK_COPY c ON c.COPY_ID = i.COPY_ID
+       JOIN BOOK b ON b.BOOK_ID = c.BOOK_ID
+       WHERE i.ISSUE_STATUS = 'ISSUED'
+         AND i.DUE_DATE < TRUNC(SYSDATE)
+       ORDER BY i.DUE_DATE)
+    LOOP
+      DBMS_OUTPUT.PUT_LINE(R.MEMBER_NO || ' ' || R.FIRST_NAME || ' ' ||
+                           R.TITLE || ' due ' ||
+                           TO_CHAR(R.DUE_DATE,'DD-MON-YYYY'));
+    END LOOP;
+  END SHOW_OVERDUE_BOOKS;
+
+  PROCEDURE SHOW_INVENTORY_SUMMARY IS
+  BEGIN
+    FOR R IN
+      (SELECT COPY_STATUS,COUNT(*) AS TOTAL_COPIES
+       FROM BOOK_COPY GROUP BY COPY_STATUS ORDER BY COPY_STATUS)
+    LOOP
+      DBMS_OUTPUT.PUT_LINE(R.COPY_STATUS || ': ' || R.TOTAL_COPIES);
+    END LOOP;
+  END SHOW_INVENTORY_SUMMARY;
+
+  PROCEDURE SHOW_MEMBER_LOANS(P_MEMBER_ID NUMBER) IS
+  BEGIN
+    FOR R IN
+      (SELECT i.ISSUE_ID,b.TITLE,i.ISSUE_DATE,i.DUE_DATE,i.ISSUE_STATUS
+       FROM BOOK_ISSUE i
+       JOIN BOOK_COPY c ON c.COPY_ID = i.COPY_ID
+       JOIN BOOK b ON b.BOOK_ID = c.BOOK_ID
+       WHERE i.MEMBER_ID = P_MEMBER_ID
+       ORDER BY i.ISSUE_DATE DESC)
+    LOOP
+      DBMS_OUTPUT.PUT_LINE(R.ISSUE_ID || ' ' || R.TITLE || ' ' ||
+                           R.ISSUE_STATUS);
+    END LOOP;
+  END SHOW_MEMBER_LOANS;
+
+END PKG_REPORTS;
+/
+
+-- Integration indexes for foreign keys and common search fields.
+CREATE INDEX IDX_BOOK_TITLE ON BOOK(TITLE);
+CREATE INDEX IDX_BOOK_CATEGORY ON BOOK(CATEGORY_ID);
+CREATE INDEX IDX_COPY_BOOK ON BOOK_COPY(BOOK_ID);
+CREATE INDEX IDX_COPY_STATUS ON BOOK_COPY(COPY_STATUS);
+CREATE INDEX IDX_ISSUE_MEMBER ON BOOK_ISSUE(MEMBER_ID);
+CREATE INDEX IDX_ISSUE_COPY_STATUS ON BOOK_ISSUE(COPY_ID,ISSUE_STATUS);
+CREATE INDEX IDX_ISSUE_DUE_DATE ON BOOK_ISSUE(DUE_DATE);
+CREATE INDEX IDX_FINE_STATUS ON FINE(FINE_STATUS);
+CREATE INDEX IDX_PAYMENT_FINE ON FINE_PAYMENT(FINE_ID);
+
+-- Views used by the application/reporting layer.
+CREATE OR REPLACE VIEW VW_AVAILABLE_BOOKS AS
+SELECT b.BOOK_ID,b.TITLE,c.CATEGORY_NAME,
+       COUNT(cp.COPY_ID) AS AVAILABLE_COPIES
+FROM BOOK b
+JOIN CATEGORY c ON c.CATEGORY_ID = b.CATEGORY_ID
+LEFT JOIN BOOK_COPY cp
+  ON cp.BOOK_ID = b.BOOK_ID AND cp.COPY_STATUS = 'AVAILABLE'
+GROUP BY b.BOOK_ID,b.TITLE,c.CATEGORY_NAME;
+
+CREATE OR REPLACE VIEW VW_CURRENT_ISSUES AS
+SELECT i.ISSUE_ID,m.MEMBER_NO,m.FIRST_NAME,b.TITLE,
+       cp.ACCESSION_NO,i.ISSUE_DATE,i.DUE_DATE
+FROM BOOK_ISSUE i
+JOIN MEMBER m ON m.MEMBER_ID = i.MEMBER_ID
+JOIN BOOK_COPY cp ON cp.COPY_ID = i.COPY_ID
+JOIN BOOK b ON b.BOOK_ID = cp.BOOK_ID
+WHERE i.ISSUE_STATUS = 'ISSUED';
+
+CREATE OR REPLACE VIEW VW_FINE_BALANCE AS
+SELECT f.FINE_ID,f.ISSUE_ID,f.AMOUNT AS ASSESSED_AMOUNT,
+       NVL(SUM(p.AMOUNT),0) AS PAID_AMOUNT,
+       f.AMOUNT-NVL(SUM(p.AMOUNT),0) AS BALANCE,
+       f.FINE_STATUS
+FROM FINE f
+LEFT JOIN FINE_PAYMENT p ON p.FINE_ID = f.FINE_ID
+GROUP BY f.FINE_ID,f.ISSUE_ID,f.AMOUNT,f.FINE_STATUS;
+
+-- Example calls to integrated package.
+-- EXEC PKG_CIRCULATION.ISSUE_BOOK(1,2,2);
+-- EXEC PKG_CIRCULATION.RETURN_BOOK(2,2,'GOOD');
+-- EXEC PKG_REPORTS.SHOW_OVERDUE_BOOKS;
+-- EXEC PKG_REPORTS.SHOW_INVENTORY_SUMMARY;
+-- EXEC PKG_REPORTS.SHOW_MEMBER_LOANS(1);
+
+-- Security grants (execute as schema owner/DBA, adapt grantee).
+-- GRANT SELECT ON VW_AVAILABLE_BOOKS TO LIBRARY_READ_ROLE;
+-- GRANT SELECT ON VW_CURRENT_ISSUES TO LIBRARY_STAFF_ROLE;
+-- GRANT EXECUTE ON PKG_CIRCULATION TO LIBRARY_STAFF_ROLE;
+-- GRANT EXECUTE ON PKG_REPORTS TO LIBRARY_READ_ROLE;
+
+===============================================================================
+WEEK 15 – TESTING, DOCUMENTATION AND FINAL DEMONSTRATION
+===============================================================================
+
+-- 1. Query and schema validation.
+SELECT TABLE_NAME FROM USER_TABLES ORDER BY TABLE_NAME;
+SELECT OBJECT_NAME,OBJECT_TYPE,STATUS
+FROM USER_OBJECTS
+WHERE STATUS <> 'VALID'
+ORDER BY OBJECT_TYPE,OBJECT_NAME;
+
+-- 2. Constraint validation.
+SELECT CONSTRAINT_NAME,TABLE_NAME,STATUS
+FROM USER_CONSTRAINTS
+WHERE STATUS <> 'ENABLED';
+
+-- 3. Duplicate business-key checks.
+SELECT MEMBER_NO,COUNT(*) FROM MEMBER
+GROUP BY MEMBER_NO HAVING COUNT(*) > 1;
+
+SELECT ACCESSION_NO,COUNT(*) FROM BOOK_COPY
+GROUP BY ACCESSION_NO HAVING COUNT(*) > 1;
+
+-- 4. Referential integrity checks.
+SELECT b.BOOK_ID
+FROM BOOK b
+WHERE NOT EXISTS
+ (SELECT 1 FROM CATEGORY c WHERE c.CATEGORY_ID = b.CATEGORY_ID);
+
+SELECT i.ISSUE_ID
+FROM BOOK_ISSUE i
+WHERE NOT EXISTS
+ (SELECT 1 FROM MEMBER m WHERE m.MEMBER_ID = i.MEMBER_ID);
+
+-- 5. No duplicate active issues per copy.
+SELECT COPY_ID,COUNT(*) AS ACTIVE_COUNT
+FROM BOOK_ISSUE
+WHERE ISSUE_STATUS = 'ISSUED'
+GROUP BY COPY_ID
+HAVING COUNT(*) > 1;
+
+-- 6. Issue and return consistency.
+SELECT i.ISSUE_ID
+FROM BOOK_ISSUE i
+WHERE i.ISSUE_STATUS = 'RETURNED'
+  AND NOT EXISTS
+      (SELECT 1 FROM BOOK_RETURN r WHERE r.ISSUE_ID = i.ISSUE_ID);
+
+SELECT r.ISSUE_ID
+FROM BOOK_RETURN r
+JOIN BOOK_ISSUE i ON i.ISSUE_ID = r.ISSUE_ID
+WHERE i.ISSUE_STATUS <> 'RETURNED';
+
+-- 7. Fine and payment reconciliation.
+SELECT f.FINE_ID,f.AMOUNT,NVL(SUM(p.AMOUNT),0) AS PAID,
+       f.AMOUNT-NVL(SUM(p.AMOUNT),0) AS BALANCE
+FROM FINE f
+LEFT JOIN FINE_PAYMENT p ON p.FINE_ID = f.FINE_ID
+GROUP BY f.FINE_ID,f.AMOUNT
+ORDER BY f.FINE_ID;
+
+-- 8. Test payment cannot exceed fine balance.
+-- Use a real unpaid fine ID and a deliberately excessive amount in a test
+-- environment only; expected result is ORA-20020 or application error.
+-- INSERT INTO FINE_PAYMENT
+--   (FINE_ID,AMOUNT,PAYMENT_MODE,RECEIVED_BY)
+-- VALUES (1,999999,'CASH',2);
+
+-- 9. Test member eligibility.
+SELECT MEMBER_ID,MEMBER_NO,STATUS
+FROM MEMBER
+WHERE STATUS <> 'ACTIVE';
+
+-- 10. Test overdue report.
+SELECT * FROM VW_CURRENT_ISSUES
+WHERE DUE_DATE < TRUNC(SYSDATE)
+ORDER BY DUE_DATE;
+
+-- 11. Test package compilation.
+SELECT OBJECT_NAME,OBJECT_TYPE,STATUS
+FROM USER_OBJECTS
+WHERE OBJECT_TYPE IN ('PACKAGE','PACKAGE BODY','PROCEDURE','FUNCTION','TRIGGER')
+ORDER BY OBJECT_TYPE,OBJECT_NAME;
+
+-- 12. Test data dictionary views.
+SELECT TABLE_NAME,NUM_ROWS,BLOCKS
+FROM USER_TABLES
+ORDER BY TABLE_NAME;
+
+SELECT INDEX_NAME,TABLE_NAME,STATUS
+FROM USER_INDEXES
+ORDER BY TABLE_NAME,INDEX_NAME;
+
+-- 13. Test explain plan (requires PLAN_TABLE to be installed).
+-- EXPLAIN PLAN FOR
+-- SELECT * FROM VW_CURRENT_ISSUES WHERE DUE_DATE < TRUNC(SYSDATE);
+-- SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY);
+
+-- 14. Final report queries.
+SELECT * FROM VW_AVAILABLE_BOOKS ORDER BY TITLE;
+SELECT * FROM VW_CURRENT_ISSUES ORDER BY DUE_DATE;
+SELECT * FROM VW_FINE_BALANCE ORDER BY FINE_ID;
+EXEC PKG_REPORTS.SHOW_INVENTORY_SUMMARY;
+
+-- 15. Final backup/export is an administrator task. Use the export/backup
+-- method approved for the installed Oracle9i environment.
+
+===============================================================================
+END OF WEEK-WISE IMPLEMENTATION
+===============================================================================
+
+FINAL DELIVERABLE CHECKLIST
+[ ] Week 1 SRS and approved business rules
+[ ] Week 2 entities, attributes and data dictionary
+[ ] Week 3 ERD, keys, cardinalities and 3NF
+[ ] Week 4 Oracle9i schema/environment prepared
+[ ] Week 5 all relational tables and constraints created
+[ ] Week 6 master/sample data inserted and DML tested
+[ ] Week 7 basic retrieval and built-in function queries executed
+[ ] Week 8 aggregate and report queries executed
+[ ] Week 9 joins, set operations and database security scripts reviewed
+[ ] Week 10 PL/SQL fundamentals executed
+[ ] Week 11 cursors and exception handling tested
+[ ] Week 12 issue/return transactions and rollback tested
+[ ] Week 13 procedures, functions, records and collections compiled
+[ ] Week 14 sequences, triggers, packages, views, indexes and grants compiled
+[ ] Week 15 test evidence, documentation and final demonstration completed
+
+NOTE ON PRODUCTION READINESS
+This is a teaching-project implementation baseline. The MAX(ID)+1 statements
+used in early Week 12/13 demonstrations are intentionally superseded by
+sequences in Week 14; do not use MAX(ID)+1 in a concurrent production system.
+For a production deployment, make all transaction IDs sequence-backed from
+the start, review authorization in the application/service layer, use a secure
+password hashing implementation outside the database, and have the library
+approve the policy values before deployment.
