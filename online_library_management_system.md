@@ -1223,6 +1223,9 @@ Attribute: Properties that describe an entity. E.g: StudentID, CourseName, or Em
 
 Relationship: A connection between entities. E.g: Student enrolls in a Course.
 
+<img width="1090" height="428" alt="image" src="https://github.com/user-attachments/assets/269de588-a31b-4522-991e-5515b20258a1" />
+
+
 Components of ER Diagram
 
 The graphical representation of this model is called an Entity-Relation Diagram (ERD).
@@ -1250,6 +1253,9 @@ They visually model data and its relationships, making complex systems easier to
 Symbols Used in ER Model
 
 ER Model is used to model the logical view of the system from a data perspective which consists of these symbols:
+
+<img width="1090" height="599" alt="image" src="https://github.com/user-attachments/assets/0e415579-4fed-45df-8045-8366f7d149e2" />
+
 
 Symbols used in ER Diagram
 
@@ -1289,6 +1295,15 @@ Entity Set
 
 Refers to an individual object of an entity type, and the collection of all entities of a particular type is called an entity set. For example, E1 is an entity that belongs to the entity type "Student," and the group of all students forms the entity set.
 
+<img width="1106" height="384" alt="image" src="https://github.com/user-attachments/assets/c20a052f-0c6f-4194-a22b-25443679a47d" />
+
+
 Entity Set
 
+<img width="394" height="584" alt="image" src="https://github.com/user-attachments/assets/4738bae9-701b-4c27-91e1-63b07c3d17db" />
+
+
 We can represent the entity sets in an ER Diagram but we can't represent individual entities because an entity is like a row in a table,
+
+<img width="1087" height="725" alt="image" src="https://github.com/user-attachments/assets/1dac8e82-7291-4a85-9521-80a6a00fff35" />
+
